@@ -156,6 +156,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         opens: usize,
+        opened: usize,
         closes: usize,
         frames: usize,
         fail_open: bool,
@@ -165,7 +166,11 @@ mod tests {
     impl Sink for Fake {
         async fn open(&mut self) -> Result<()> {
             self.opens += 1;
-            if self.fail_open { anyhow::bail!("bridge unreachable") } else { Ok(()) }
+            if self.fail_open {
+                anyhow::bail!("bridge unreachable")
+            }
+            self.opened += 1;
+            Ok(())
         }
         fn send(&mut self, _: &[(u8, Rgb)]) -> Result<()> {
             self.frames += 1;
@@ -225,5 +230,39 @@ mod tests {
         assert_eq!(l.sink.opens, 2);
         l.show(at(7100), Some(&RED)).await;
         assert_eq!(l.sink.opens, 3);
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        /// ddc42b7 (one owner for the stream): whatever is asked of the lights
+        /// and whatever fails, the stream opens and closes in turn, frames only
+        /// go out while it is open and only when asked, the status says
+        /// "streaming" only then, and 1.5 s with nothing to show gives the lights back.
+        #[test]
+        fn the_stream_opens_and_closes_in_turn(
+            steps in prop::collection::vec((1u64..3000, any::<bool>(), any::<bool>(), any::<bool>()), 1..60),
+        ) {
+            let run = async {
+                let t0 = Instant::now();
+                let (mut l, live) = lights(Fake::default());
+                let (mut ms, mut idle_from) = (0, None);
+                for (dt, show, fail_open, fail_send) in steps {
+                    ms += dt;
+                    (l.sink.fail_open, l.sink.fail_send) = (fail_open, fail_send);
+                    let (was_open, opens, frames) = (l.open, l.sink.opens, l.sink.frames);
+                    l.show(t0 + Duration::from_millis(ms), show.then_some(&RED[..])).await;
+                    assert_eq!(l.sink.opened - l.sink.closes, l.open as usize, "opened and closed in turn");
+                    assert!(l.open || !live.status.lock().unwrap().streaming, "streaming while closed");
+                    let sent = l.sink.frames - frames;
+                    assert!(sent <= 1 && (sent == 0 || show), "a frame nobody asked for");
+                    assert!(sent == 0 || was_open || l.sink.opens > opens, "a frame on a closed stream");
+                    assert!(show || l.sink.opens == opens, "opened with nothing to show");
+                    idle_from = if show { None } else { idle_from.or(Some(ms)) };
+                    assert!(!l.open || idle_from.is_none_or(|from| ms - from < 1500), "kept open while idle");
+                }
+            };
+            tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(run);
+        }
     }
 }

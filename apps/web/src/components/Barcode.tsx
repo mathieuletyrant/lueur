@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { cx } from "../ui";
 
@@ -12,15 +12,15 @@ export function Barcode({ path, duration, at, className }: { path: string; durat
       alive = false;
     };
   }, [path, duration]);
-  const step = colors ? 100 / colors.length : 0;
+  // 240 stops: built once per film, not at every status poll.
+  const background = useMemo(() => {
+    const step = 100 / (colors?.length || 1);
+    return colors && `linear-gradient(to right, ${colors.map((c, i) => `${c} ${i * step}% ${(i + 1) * step}%`).join(", ")})`;
+  }, [colors]);
   return (
     <div
       className={cx("relative h-1.5 overflow-hidden rounded-full bg-white/[0.04]", className)}
-      style={
-        colors && {
-          background: `linear-gradient(to right, ${colors.map((c, i) => `${c} ${i * step}% ${(i + 1) * step}%`).join(", ")})`,
-        }
-      }
+      style={{ background }}
     >
       {at != null && (
         <span className="absolute inset-y-0 w-0.5 -translate-x-1/2 bg-white shadow-[0_0_4px_rgb(0_0_0/0.8)]" style={{ left: `${at * 100}%` }} />

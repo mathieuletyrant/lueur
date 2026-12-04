@@ -113,22 +113,12 @@ impl Mapping {
             .map(|ch| {
                 let u = fx(ch.position.x);
                 let v = 1.0 - fz(ch.position.z);
-                let mut w = Vec::new();
-                let mut total = 0.0;
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let cu = (c as f32 + 0.5) / cols as f32;
-                        let cv = (r as f32 + 0.5) / rows as f32;
-                        let d = ((cu - u) / (0.15 * spread)).powi(2) + ((cv - v) / (0.18 * spread)).powi(2);
-                        let k = (-0.5 * d).exp();
-                        if k > 0.01 {
-                            w.push((r * cols + c, k));
-                            total += k;
-                        }
-                    }
-                }
-                w.iter_mut().for_each(|(_, k)| *k /= total);
-                (ch.channel_id, w)
+                let cells = (0..rows * cols).map(|i| {
+                    let cu = ((i % cols) as f32 + 0.5) / cols as f32;
+                    let cv = ((i / cols) as f32 + 0.5) / rows as f32;
+                    ((cu - u) / (0.15 * spread)).powi(2) + ((cv - v) / (0.18 * spread)).powi(2)
+                });
+                (ch.channel_id, weights(cells))
             })
             .collect();
         Self { channels, made_for: (false, cols as u8, rows as u8, look.spread, look.fit_area) }
@@ -155,18 +145,9 @@ impl Mapping {
             .map(|ch| {
                 let u = (ch.position.x + 1.0) / 2.0;
                 let v = (1.0 - ch.position.z) / 2.0;
-                let mut w = Vec::new();
-                let mut total = 0.0;
-                for (i, (cu, cv)) in cells.iter().enumerate() {
-                    let d = (((cu - u) * 16.0).powi(2) + ((cv - v) * 9.0).powi(2)) / sigma.powi(2);
-                    let k = (-0.5 * d).exp();
-                    if k > 0.01 {
-                        w.push((i, k));
-                        total += k;
-                    }
-                }
-                w.iter_mut().for_each(|(_, k)| *k /= total);
-                (ch.channel_id, w)
+                let cells =
+                    cells.iter().map(|(cu, cv)| (((cu - u) * 16.0).powi(2) + ((cv - v) * 9.0).powi(2)) / sigma.powi(2));
+                (ch.channel_id, weights(cells))
             })
             .collect();
         Self { channels, made_for: (true, cols, rows, look.spread, look.fit_area) }
@@ -189,6 +170,21 @@ impl Mapping {
             out.push((*id, c));
         }
     }
+}
+
+/// A channel's Gaussian weights, adding up to 1, from each cell's squared
+/// distance to it (in widths of the Gaussian). Cells weighing under 1 % are
+/// left out; a channel too far from every cell reads the nearest one, so no
+/// light stays black whatever the spread.
+fn weights(distances: impl Iterator<Item = f32>) -> Vec<(usize, f32)> {
+    let all: Vec<(usize, f32)> = distances.enumerate().collect();
+    let mut w: Vec<(usize, f32)> = all.iter().map(|(i, d)| (*i, (-0.5 * d).exp())).filter(|(_, k)| *k > 0.01).collect();
+    if w.is_empty() {
+        w.extend(all.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| (*i, 1.0)));
+    }
+    let total: f32 = w.iter().map(|(_, k)| k).sum();
+    w.iter_mut().for_each(|(_, k)| *k /= total);
+    w
 }
 
 /// How far along the edge a Strip LED reads (the Gaussian's width), in
@@ -228,15 +224,8 @@ mod tests {
             fps: 10.0,
             cols: 1,
             rows: 1,
-            source_size: 0,
-            source: String::new(),
             frames,
-            edge_cols: 0,
-            edge_rows: 0,
-            edges: Vec::new(),
-            exposure: 1.0,
-            cuts: Vec::new(),
-            flash_gains: Vec::new(),
+            ..Track::default()
         }
     }
 
@@ -376,5 +365,66 @@ mod tests {
         m.colors(&grid, &mut out);
         assert!(out[0].1[0] > 0.95 && out[0].1[2] < 0.05, "{:?}", out[0]);
         assert!(out[1].1[2] > 0.95 && out[1].1[0] < 0.05, "{:?}", out[1]);
+    }
+
+    use proptest::prelude::*;
+
+    fn lights_at(positions: &[(f32, f32)]) -> Vec<Channel> {
+        let at = |(i, (x, z)): (usize, &(f32, f32))| Channel { channel_id: i as u8, position: Position { x: *x, y: 0.0, z: *z } };
+        positions.iter().enumerate().map(at).collect()
+    }
+
+    /// Every channel reads cells of the screen, with weights adding up to 1.
+    fn reads_the_screen(m: &Mapping, cells: usize) -> Result<(), TestCaseError> {
+        for (id, w) in &m.channels {
+            let total: f32 = w.iter().map(|(_, k)| k).sum();
+            prop_assert!((total - 1.0).abs() < 1e-3, "channel {id} weighs {total}");
+            prop_assert!(w.iter().all(|(i, k)| *i < cells && *k > 0.0), "channel {id}: {w:?}");
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Invariant: every light reads some of the screen, wherever it sits and whatever the spread.
+        #[test]
+        fn every_light_reads_some_of_the_screen(
+            positions in prop::collection::vec((-1f32..=1.0, -1f32..=1.0), 1..10), spread in 0f32..6.0, fit_area: bool,
+        ) {
+            let m = Mapping::new(&lights_at(&positions), 16, 9, &Look { spread, fit_area, ..Look::default() });
+            reads_the_screen(&m, 16 * 9)?;
+        }
+
+        /// 388efed (stretch positions to the area): however close to the
+        /// center Hue places them, the leftmost light reads the left edge of
+        /// the screen and the rightmost its right edge.
+        #[test]
+        fn lights_grouped_around_the_tv_still_reach_the_edges(
+            xs in prop::collection::vec(-1f32..=1.0, 2..8), z in -1f32..=1.0,
+        ) {
+            let (lo, hi) = xs.iter().fold((f32::MAX, f32::MIN), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
+            prop_assume!(hi - lo > 0.2);
+            let m = Mapping::new(&lights_at(&xs.iter().map(|x| (*x, z)).collect::<Vec<_>>()), 16, 9, &Look::default());
+            // Where on the screen's width a light reads, on average: 0 is the left edge, 1 the right.
+            let reads = |x: f32| {
+                let w = &m.channels[xs.iter().position(|v| *v == x).unwrap()].1;
+                w.iter().map(|(i, k)| ((i % 16) as f32 + 0.5) / 16.0 * k).sum::<f32>()
+            };
+            prop_assert!(reads(lo) < 0.2 && reads(hi) > 0.8, "{} {}", reads(lo), reads(hi));
+        }
+
+        /// Invariant (a counterexample fixed: under 28 % of spread, a LED
+        /// between two Edge cells read none and stayed black): every LED of a
+        /// Strip reads some of the Edges.
+        #[test]
+        fn every_led_reads_some_of_the_edges(sides in [0u16..60, 0u16..60, 0u16..60, 0u16..60], spread in 0f32..6.0) {
+            prop_assume!(sides.iter().sum::<u16>() > 0);
+            let [left, top, right, bottom] = sides;
+            let cfg = crate::config::WledConfig { left, top, right, bottom, ..Default::default() };
+            let leds = crate::wled::channels(&cfg).unwrap();
+            let m = Mapping::along_edges(&leds, 64, 36, &Look { spread, ..Look::default() });
+            reads_the_screen(&m, 2 * (64 + 36))?;
+        }
     }
 }

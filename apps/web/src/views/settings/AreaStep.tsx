@@ -66,5 +66,3 @@ export function AreaStep({ done, locked }: { done: boolean; locked: boolean }) {
     </Step>
   );
 }
-
-/* -------------------------------------------------------------- Jellyfin */

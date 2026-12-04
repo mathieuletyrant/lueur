@@ -271,10 +271,7 @@ impl Player {
                         let correction = clock.report(np);
                         log_correction(&correction, &clock, np);
                         diagnostics.on_report(np.at, np.ticks, &correction);
-                        // First seen paused (a session lingering after the app quit, ~20 s
-                        // later): the lights wait for it to play.
-                        let since = if new { now.checked_sub(PAUSE_TIMEOUT).unwrap_or(now) } else { now };
-                        paused_since = if np.paused { paused_since.or(Some(since)) } else { None };
+                        paused_since = paused_from(paused_since, np.paused, new, now);
                     }
                     None => {
                         current = None;
@@ -402,6 +399,14 @@ impl Player {
         }
         t.clone()
     }
+}
+
+/// Since when the film is paused, after a report. First seen paused (a
+/// session lingering after the app quit, ~20 s later): as if paused for long
+/// already, so the lights wait for it to play.
+fn paused_from(since: Option<Instant>, paused: bool, new: bool, now: Instant) -> Option<Instant> {
+    let from = if new { now.checked_sub(PAUSE_TIMEOUT).unwrap_or(now) } else { now };
+    if paused { since.or(Some(from)) } else { None }
 }
 
 /// The Track of what is playing, if it exists already.
@@ -558,7 +563,8 @@ fn hue_to_rgb(h: f32) -> Rgb {
 
 #[cfg(test)]
 mod tests {
-    use super::{timecode, timecode_tenths};
+    use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn timecodes_read_like_a_player() {
@@ -568,5 +574,24 @@ mod tests {
         assert_eq!(timecode(-3.0), "0:00");
         assert_eq!(timecode_tenths(754.46), "12:34.5");
         assert_eq!(timecode_tenths(59.96), "1:00.0");
+    }
+
+    proptest! {
+        /// 247473a: a session first seen paused is past the pause timeout at
+        /// once, so the lights stay off; a pause seen starting counts from then.
+        #[test]
+        fn a_session_first_seen_paused_leaves_the_lights_off(
+            paused: bool, new: bool, since in prop::option::of(0u64..200_000),
+        ) {
+            let now = Instant::now() + Duration::from_secs(200);
+            let since = since.map(|ms| now - Duration::from_millis(ms));
+            let lit = |from: Option<Instant>| from.is_none_or(|p| now - p < PAUSE_TIMEOUT);
+            let from = paused_from(since, paused, new, now);
+            match (paused, since) {
+                (false, _) => prop_assert_eq!(from, None),
+                (true, Some(_)) => prop_assert_eq!(from, since),
+                (true, None) => prop_assert_eq!(lit(from), !new),
+            }
+        }
     }
 }

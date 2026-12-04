@@ -2,13 +2,12 @@ import { AlertTriangle, Loader2 } from "lucide-react";
 import { type ReactNode } from "react";
 import { cx } from "./format";
 
-type Tone = "neutral" | "green" | "amber" | "red" | "blue";
+type Tone = "neutral" | "green" | "amber" | "blue";
 
 const tones: Record<Tone, string> = {
   neutral: "bg-white/[0.06] text-zinc-300 ring-white/10",
   green: "bg-emerald-400/10 text-emerald-300 ring-emerald-400/20",
   amber: "bg-amber-400/10 text-amber-300 ring-amber-400/20",
-  red: "bg-rose-400/10 text-rose-300 ring-rose-400/20",
   blue: "bg-sky-400/10 text-sky-300 ring-sky-400/20",
 };
 
@@ -16,7 +15,6 @@ const dots: Record<Tone, string> = {
   neutral: "bg-zinc-400",
   green: "bg-emerald-400",
   amber: "bg-amber-400",
-  red: "bg-rose-400",
   blue: "bg-sky-400",
 };
 

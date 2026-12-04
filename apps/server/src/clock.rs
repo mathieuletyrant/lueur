@@ -171,6 +171,7 @@ impl PlaybackClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn sync(learn: bool, jump: f64, drift: f64) -> SyncConfig {
         SyncConfig { learn_report_delay: learn, jump_ms: jump * 1000.0, drift_ms: drift * 1000.0 }
@@ -305,5 +306,77 @@ mod tests {
         }
         assert!(worst < 0.2, "the clock strayed {worst:.2} s from the truth");
         assert!(nudges < 10, "{nudges} nudges");
+    }
+
+    proptest! {
+        /// 7a855d3: resuming never adds the pause, however long it lasted and
+        /// whether or not the app reported during it.
+        #[test]
+        fn resuming_never_adds_the_pause(
+            pos in 0f64..7200.0, played in 1f64..100.0, pause in 0.1f64..100_000.0,
+            reports in 0usize..5, after in 0f64..60.0, learn: bool,
+        ) {
+            let t0 = Instant::now();
+            let at = |s: f64| t0 + Duration::from_secs_f64(s);
+            let mut c = PlaybackClock::new(&sync(learn, 0.75, 0.1));
+            c.report(&np(t0, "a", pos, 0.0, false, None));
+            let stopped = pos + played;
+            for k in 0..=reports {
+                let s = played + pause * k as f64 / (reports + 1) as f64;
+                c.report(&np(t0, "a", stopped, s, true, None));
+                prop_assert!((c.position(at(s + 1.0)).unwrap() - stopped).abs() < 1e-6);
+            }
+            prop_assert_eq!(c.report(&np(t0, "a", stopped, played + pause, false, None)), Correction::Restarted);
+            let got = c.position(at(played + pause + after)).unwrap();
+            prop_assert!((got - (stopped + after)).abs() < 1e-6, "{got} for {}", stopped + after);
+        }
+
+        /// 88ed7c6: the position is extrapolated from when the report changed.
+        /// The same report seen again and again, whatever its check-in says, moves nothing.
+        #[test]
+        fn the_same_report_seen_again_moves_nothing(
+            pos in 0f64..7200.0, gaps in prop::collection::vec(0.01f64..5.0, 1..40), checkin in prop::option::of(0f64..30.0),
+        ) {
+            let t0 = Instant::now();
+            let mut c = PlaybackClock::new(&sync(false, 0.75, 0.1));
+            c.report(&np(t0, "a", pos, 0.0, false, checkin));
+            let start = c.position(t0).unwrap();
+            let mut s = 0.0;
+            for gap in gaps {
+                s += gap;
+                let correction = c.report(&np(t0, "a", pos, s, false, checkin.map(|age| age + s)));
+                prop_assert!(matches!(correction, Correction::Steady { error } if error.abs() < 1e-6), "{correction:?}");
+                let now = c.position(t0 + Duration::from_secs_f64(s)).unwrap();
+                prop_assert!((now - (start + s)).abs() < 1e-6, "{now} for {}", start + s);
+            }
+        }
+
+        /// 825089d: reports swinging around the truth never make the clock
+        /// jump, and it stays within their swing instead of chasing each one.
+        #[test]
+        fn noisy_reports_never_make_the_clock_jump(
+            noise in prop::collection::vec(-0.3f64..0.3, 2..80), every in 0.5f64..3.0,
+        ) {
+            let t0 = Instant::now();
+            let mut c = PlaybackClock::new(&sync(false, 0.75, 0.1));
+            for (k, n) in noise.iter().enumerate() {
+                let s = k as f64 * every;
+                let correction = c.report(&np(t0, "a", 300.0 + s + n, s, false, None));
+                prop_assert_eq!(matches!(correction, Correction::Restarted | Correction::Jumped { .. }), k == 0, "{:?}", correction);
+                let off = c.position(t0 + Duration::from_secs_f64(s)).unwrap() - (300.0 + s);
+                prop_assert!(off.abs() <= 0.3 + 1e-6, "{off} s from the truth");
+            }
+        }
+
+        /// Invariant: between two reports the clock runs at the film's speed; paused, it holds still.
+        #[test]
+        fn between_reports_the_clock_runs_at_film_speed(pos in 0f64..7200.0, a in 0f64..1000.0, b in 0f64..1000.0, paused: bool) {
+            let t0 = Instant::now();
+            let mut c = PlaybackClock::new(&sync(true, 0.75, 0.1));
+            c.report(&np(t0, "a", pos, 0.0, paused, None));
+            let at = |s: f64| c.position(t0 + Duration::from_secs_f64(s)).unwrap();
+            let ran = if paused { 0.0 } else { b - a };
+            prop_assert!((at(b) - at(a) - ran).abs() < 1e-6);
+        }
     }
 }

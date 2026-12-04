@@ -12,6 +12,22 @@ export function FrameTest() {
   const { status, cfg } = useApp();
   const videos = useLoad(api.videos);
   const analyzed = useMemo(() => (videos.data ?? []).filter((v) => v.duration), [videos.data]);
+  // One option per analyzed video: built once, not at every status poll or slider move.
+  const options = useMemo(
+    () =>
+      [...new Set(analyzed.map((v) => v.library))].map((lib) => (
+        <optgroup key={lib} label={lib}>
+          {analyzed
+            .filter((v) => v.library === lib)
+            .map((v) => (
+              <option key={v.path} value={v.path}>
+                {v.folder && v.folder !== v.name ? `${v.folder} · ${v.name}` : v.name}
+              </option>
+            ))}
+        </optgroup>
+      )),
+    [analyzed],
+  );
   const [path, setPath] = useState("");
   const [t, setT] = useState(0);
   const [shown, setShown] = useState(0); // the time of the frame on screen (debounced)
@@ -79,17 +95,7 @@ export function FrameTest() {
                 setT(Math.round((v?.duration ?? 0) / 4));
               }}
             >
-              {[...new Set(analyzed.map((v) => v.library))].map((lib) => (
-                <optgroup key={lib} label={lib}>
-                  {analyzed
-                    .filter((v) => v.library === lib)
-                    .map((v) => (
-                      <option key={v.path} value={v.path}>
-                        {v.folder && v.folder !== v.name ? `${v.folder} · ${v.name}` : v.name}
-                      </option>
-                    ))}
-                </optgroup>
-              ))}
+              {options}
             </Select>
           </label>
           {video?.duration && <Barcode path={video.path} duration={video.duration} at={t / video.duration} className="h-3" />}

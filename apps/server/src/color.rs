@@ -280,4 +280,53 @@ mod tests {
         let off = Look { black_threshold: 0.0, ..look };
         assert_eq!(off.apply([0.01; 3]), [0.01; 3]);
     }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        /// 53d93fc (tone-map HDR10): a grey stays grey, and a brighter signal never reads darker.
+        #[test]
+        fn hdr_greys_stay_grey_and_keep_their_order(a: u16, b: u16) {
+            let (lo, hi) = (hdr_to_srgb([a.min(b); 3]), hdr_to_srgb([a.max(b); 3]));
+            prop_assert!(lo.iter().max().unwrap() - lo.iter().min().unwrap() <= 1, "{lo:?}");
+            prop_assert!(lo.iter().zip(hi).all(|(l, h)| *l <= h), "{lo:?} {hi:?}");
+        }
+
+        /// 53d93fc: highlights roll off in order, never brighter than they came, never past white.
+        #[test]
+        fn highlights_roll_off_in_order_and_stay_under_white(x in 0f32..100.0, y in 0f32..100.0) {
+            let (lo, hi) = (x.min(y), x.max(y));
+            prop_assert!(roll_off(lo) <= roll_off(hi) && roll_off(hi) <= hi.min(1.0) + 1e-6);
+        }
+
+        /// 53d93fc: the hue holds. The strongest channel of an HDR color is still the strongest in SDR.
+        #[test]
+        fn hdr_keeps_the_strongest_channel(px: [u16; 3]) {
+            let lut = pq_lut();
+            let [r, g, b] = px.map(|v| lut[v as usize]);
+            // In BT.709 primaries, as `hdr_to_srgb` sees it.
+            let lin = [
+                1.660_491 * r - 0.587_641 * g - 0.072_850 * b,
+                -0.124_550 * r + 1.132_9 * g - 0.008_349 * b,
+                -0.018_151 * r - 0.100_579 * g + 1.118_73 * b,
+            ];
+            let out = hdr_to_srgb(px);
+            let strongest = (0..3).max_by(|a, b| lin[*a].total_cmp(&lin[*b])).unwrap();
+            prop_assert!(out.iter().all(|v| *v <= out[strongest]), "{lin:?} {out:?}");
+        }
+
+        /// Invariant: whatever the Look, within the UI's ranges, a light gets a color: 0 to 1, each channel.
+        #[test]
+        fn any_look_gives_a_color_between_0_and_1(
+            c in [0f32..=1.0, 0f32..=1.0, 0f32..=1.0],
+            (brightness, saturation, min_brightness) in (0f32..9.0, 0f32..3.0, 0f32..=1.0),
+            (warm_greys, black_threshold, black_falloff) in (0f32..=1.0, 0f32..0.3, 0.1f32..5.0),
+        ) {
+            let look = Look {
+                brightness, saturation, min_brightness, warm_greys, black_threshold, black_falloff, ..Look::default()
+            };
+            let out = look.apply(c);
+            prop_assert!(out.iter().all(|v| (0.0..=1.0 + 1e-5).contains(v)), "{out:?}");
+        }
+    }
 }

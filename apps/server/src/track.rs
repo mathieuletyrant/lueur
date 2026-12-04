@@ -56,6 +56,26 @@ pub struct Track {
     pub flash_gains: Vec<f32>,
 }
 
+/// An empty film on a grid of one cell, as analyzed: no Edges, exposure untouched.
+impl Default for Track {
+    fn default() -> Self {
+        Self {
+            fps: 24.0,
+            cols: 1,
+            rows: 1,
+            source_size: 0,
+            source: String::new(),
+            frames: Vec::new(),
+            edge_cols: 0,
+            edge_rows: 0,
+            edges: Vec::new(),
+            exposure: 1.0,
+            cuts: Vec::new(),
+            flash_gains: Vec::new(),
+        }
+    }
+}
+
 impl Track {
     pub fn cells(&self) -> usize {
         self.cols as usize * self.rows as usize
@@ -112,9 +132,18 @@ impl Track {
     }
 
     pub fn load(path: &Path) -> Result<Track> {
-        let mut data = Vec::new();
-        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?.read_to_end(&mut data)?;
-        if data.len() < 25 || &data[..5] != MAGIC {
+        let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // The header: 26 bytes, a source path of at most 64 KB. The rest is read as it is decoded.
+        let mut data = vec![0u8; 26 + 2 + u16::MAX as usize];
+        let mut have = 0;
+        while have < data.len() {
+            match file.read(&mut data[have..])? {
+                0 => break,
+                n => have += n,
+            }
+        }
+        data.truncate(have);
+        if data.len() < 26 || &data[..5] != MAGIC {
             bail!("{} is not a lueur track", path.display());
         }
         let version = data[5];
@@ -129,27 +158,33 @@ impl Track {
         let (edge_cols, edge_rows, at) = if version == 1 { (0, 0, 24) } else { (data[24], data[25], 26) };
         let src_len = u16::from_le_bytes(data.get(at..at + 2).context("truncated track")?.try_into()?) as usize;
         let source = String::from_utf8(data.get(at + 2..at + 2 + src_len).context("truncated track")?.to_vec())?;
-        let mut body = zstd::decode_all(&data[at + 2 + src_len..])?;
+        if cols == 0 || rows == 0 || !(fps.is_finite() && fps > 0.0) {
+            bail!("{} has a broken header ({cols}×{rows} at {fps} fps)", path.display());
+        }
         let mut t = Track {
             fps,
             cols,
             rows,
             source_size,
             source,
-            frames: Vec::new(),
             edge_cols,
             edge_rows,
-            edges: Vec::new(),
-            exposure: 1.0,
-            cuts: Vec::new(),
-            flash_gains: Vec::new(),
+            ..Track::default()
         };
-        let grids = count * t.frame_len();
-        if body.len() != grids + count * t.edge_cells() * 3 {
-            bail!("truncated track (expected {count} frames)");
+        // Decoded straight into the grids and the Edges: no copy of a film's 100+ MB.
+        let mut body = zstd::Decoder::new(data[at + 2 + src_len..].chain(file))?;
+        let truncated = || anyhow::anyhow!("truncated track (expected {count} frames)");
+        let (grids, edges) = (count * t.frame_len(), count * t.edge_cells() * 3);
+        for (into, len) in [(&mut t.frames, grids), (&mut t.edges, edges)] {
+            // A damaged header may ask for terabytes: refused, not a crash.
+            into.try_reserve_exact(len).map_err(|_| truncated())?;
+            if body.by_ref().take(len as u64).read_to_end(into)? != len {
+                return Err(truncated());
+            }
         }
-        t.edges = body.split_off(grids);
-        t.frames = body;
+        if body.read(&mut [0])? != 0 {
+            bail!("{} holds more than its {count} frames", path.display());
+        }
         if version != 1 {
             let (grid_len, edge_len) = (t.frame_len(), t.edge_cells() * 3);
             undo_differences(&mut t.frames, grid_len);
@@ -166,17 +201,9 @@ impl Track {
     /// brightest cell. Only ever brightens, at most 3×.
     fn measure_exposure(&self) -> f32 {
         let n = self.frame_count();
-        let mut levels: Vec<f32> = (0..n)
-            .step_by(6)
-            .map(|i| {
-                self.frame(i)
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .map(|c| luminance([srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2])]))
-                    .fold(0.0, f32::max)
-            })
-            .collect();
+        let lum = luminance_of_bytes();
+        let mut levels: Vec<f32> =
+            (0..n).step_by(6).map(|i| self.frame(i).as_chunks::<3>().0.iter().map(&lum).fold(0.0, f32::max)).collect();
         if levels.is_empty() {
             return 1.0;
         }
@@ -216,14 +243,11 @@ impl Track {
     /// is no Flash. Empty when there is none.
     fn find_flashes(&self) -> Vec<f32> {
         let n = self.frame_count();
+        let lum = luminance_of_bytes();
         let level: Vec<f32> = (0..n)
             .map(|i| {
                 let cells = self.frame(i).as_chunks::<3>().0;
-                let sum: f32 = cells
-                    .iter()
-                    .map(|c| luminance([srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2])]))
-                    .sum();
-                sum / cells.len().max(1) as f32
+                cells.iter().map(&lum).sum::<f32>() / cells.len().max(1) as f32
             })
             .collect();
         let longest = ((FLASH_MAX * self.fps as f64).round() as usize).max(1);
@@ -319,6 +343,21 @@ impl Track {
     }
 }
 
+/// The luminance (linear light) of an sRGB cell, from one table per channel:
+/// `load` asks for it 25 million times for a film.
+fn luminance_of_bytes() -> impl Fn(&[u8; 3]) -> f32 {
+    let mut t = [[0f32; 256]; 3];
+    for v in 0..=255u8 {
+        let mut c = [0.0; 3];
+        for ch in 0..3 {
+            c[ch] = srgb_to_linear(v);
+            t[ch][v as usize] = luminance(c);
+            c[ch] = 0.0;
+        }
+    }
+    move |c| t[0][c[0] as usize] + t[1][c[1] as usize] + t[2][c[2] as usize]
+}
+
 /// Per-frame gains (the Flash guard), applied as strongly as `guard` says.
 struct Gains<'a> {
     gains: &'a [f32],
@@ -369,27 +408,41 @@ fn sample_cells(data: &[u8], cells: usize, fps: f32, t: f64, gains: &Gains, out:
 fn sample_cells_centered(data: &[u8], cells: usize, fps: f32, t: f64, half: f64, gains: &Gains, out: &mut Vec<Rgb>) {
     let step = 1.0 / fps as f64;
     let m = (half / step).floor() as i32;
-    if m < 1 {
+    let len = cells * 3;
+    let n = data.len().checked_div(len).unwrap_or(0);
+    if m < 1 || n == 0 {
         return sample_cells(data, cells, fps, t, gains, out);
     }
-    let mut acc = vec![[0f32; 3]; cells];
+    // The samples are one frame apart, so they share their frames: each frame
+    // is read once, with the weights of the samples it is part of.
+    let mut frames: Vec<(usize, f32)> = Vec::with_capacity(2 * m as usize + 2);
+    let mut add = |frame: usize, w: f32| match frames.iter_mut().find(|f| f.0 == frame) {
+        Some(f) => f.1 += w,
+        None => frames.push((frame, w)),
+    };
     let mut total = 0.0;
-    let mut g = Vec::new();
     for i in -m..=m {
         let w = (1.0 - i.abs() as f64 * step / half) as f32;
         if w <= 0.0 {
             continue;
         }
-        sample_cells(data, cells, fps, t + i as f64 * step, gains, &mut g);
-        for (a, c) in acc.iter_mut().zip(&g) {
-            for ch in 0..3 {
-                a[ch] += c[ch] * w;
-            }
-        }
+        let f = ((t + i as f64 * step).max(0.0) * fps as f64).min((n - 1) as f64);
+        let at = f.floor() as usize;
+        let k = (f - at as f64) as f32;
+        add(at, w * (1.0 - k));
+        add((at + 1).min(n - 1), w * k);
         total += w;
     }
     out.clear();
-    out.extend(acc.iter().map(|a| a.map(|v| v / total)));
+    out.resize(cells, [0.0; 3]);
+    for (frame, w) in frames {
+        let w = w * gains.at(frame) / total;
+        for (o, c) in out.iter_mut().zip(data[frame * len..][..len].as_chunks::<3>().0) {
+            for ch in 0..3 {
+                o[ch] += srgb_to_linear(c[ch]) * w;
+            }
+        }
+    }
 }
 
 /// Each frame of `len` bytes minus the frame before it (the first one as it is).
@@ -398,8 +451,11 @@ fn differences(data: &[u8], len: usize) -> Vec<u8> {
     if len == 0 {
         return out;
     }
-    for i in (len..data.len()).rev() {
-        out[i] = data[i].wrapping_sub(data[i - len]);
+    // Frame by frame, so the compiler handles 16 bytes at a time.
+    for (o, before) in out.chunks_mut(len).skip(1).zip(data.chunks(len)) {
+        for (o, b) in o.iter_mut().zip(before) {
+            *o = o.wrapping_sub(*b);
+        }
     }
     out
 }
@@ -409,8 +465,11 @@ fn undo_differences(data: &mut [u8], len: usize) {
     if len == 0 {
         return;
     }
-    for i in len..data.len() {
-        data[i] = data[i].wrapping_add(data[i - len]);
+    for at in (len..data.len()).step_by(len) {
+        let (before, frame) = data.split_at_mut(at);
+        for (v, b) in frame.iter_mut().zip(&before[at - len..]) {
+            *v = v.wrapping_add(*b);
+        }
     }
 }
 
@@ -480,12 +539,7 @@ mod tests {
             source_size: 42,
             source: "/x/film.mkv".into(),
             frames,
-            edge_cols: 0,
-            edge_rows: 0,
-            edges: Vec::new(),
-            exposure: 1.0,
-            cuts: Vec::new(),
-            flash_gains: Vec::new(),
+            ..Track::default()
         };
         let p = dir.join("t.lueur");
         t.save(&p).unwrap();
@@ -502,15 +556,8 @@ mod tests {
             fps: 10.0,
             cols: 1,
             rows: 1,
-            source_size: 0,
-            source: String::new(),
             frames: [[0; 30], [255; 30]].concat(),
-            edge_cols: 0,
-            edge_rows: 0,
-            edges: Vec::new(),
-            exposure: 1.0,
-            cuts: Vec::new(),
-            flash_gains: Vec::new(),
+            ..Track::default()
         };
         let mut g = Vec::new();
         cut.sample_for_lights(0.95, Some(0.3), false, 0.0, &mut g);
@@ -542,9 +589,7 @@ mod tests {
             edge_cols: 2,
             edge_rows: 1,
             edges: edges.clone(),
-            exposure: 1.0,
-            cuts: Vec::new(),
-            flash_gains: Vec::new(),
+            ..Track::default()
         };
         let p = dir.join("t.lueur");
         t.save(&p).unwrap();
@@ -585,15 +630,8 @@ mod tests {
             fps: 10.0,
             cols: 1,
             rows: 1,
-            source_size: 0,
-            source: String::new(),
             frames: frames.iter().flat_map(|v| [*v; 3]).collect(),
-            edge_cols: 0,
-            edge_rows: 0,
-            edges: Vec::new(),
-            exposure: 1.0,
-            cuts: Vec::new(),
-            flash_gains: Vec::new(),
+            ..Track::default()
         };
         let cuts = t.find_cuts();
         assert_eq!(cuts.len(), 2, "{cuts:?}");
@@ -616,15 +654,8 @@ mod tests {
             fps: 24.0,
             cols: 1,
             rows: 1,
-            source_size: 0,
-            source: String::new(),
             frames: levels.iter().flat_map(|v| [*v; 3]).collect(),
-            edge_cols: 0,
-            edge_rows: 0,
-            edges: Vec::new(),
-            exposure: 1.0,
-            cuts: Vec::new(),
-            flash_gains: Vec::new(),
+            ..Track::default()
         };
         let gains = t.find_flashes();
         assert_eq!(gains.len(), levels.len());
@@ -646,5 +677,163 @@ mod tests {
         assert!(g[0][0] > 0.99);
         // No Flash in a film without any.
         assert!(Track { frames: vec![40; 3 * 48], flash_gains: Vec::new(), ..t }.find_flashes().is_empty());
+    }
+
+    use proptest::prelude::*;
+
+    fn tmp() -> PathBuf {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("lueur-prop-{}-{n}.lueur", std::process::id()))
+    }
+
+    prop_compose! {
+        /// A small Track of any shape, with or without Edges, frames or Flash gains.
+        fn tracks()(
+            (cols, rows, edge_cols, edge_rows) in (1u8..4, 1u8..4, 0u8..3, 0u8..3),
+            count in 0usize..8,
+            fps in 1f32..120.0,
+            source in "[a-zé/ .]{0,20}",
+            source_size: u64,
+            seed: u64,
+            flashes: bool,
+        ) -> Track {
+            let mut s = seed;
+            let mut bytes = |n: usize| -> Vec<u8> {
+                (0..n)
+                    .map(|_| {
+                        s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                        (s >> 56) as u8
+                    })
+                    .collect()
+            };
+            let frames = bytes(count * cols as usize * rows as usize * 3);
+            let edges = bytes(count * 2 * (edge_cols as usize + edge_rows as usize) * 3);
+            let flash_gains = if flashes { bytes(count).iter().map(|b| (*b as f32 + 1.0) / 256.0).collect() } else { vec![] };
+            Track { fps, cols, rows, source_size, source, frames, edge_cols, edge_rows, edges, flash_gains, ..Track::default() }
+        }
+    }
+
+    /// Centered smoothing as it is defined: plain samples one frame apart,
+    /// averaged with triangular weights. The slow way, to check the fast one.
+    fn centered_by_definition(t: &Track, at: f64, half: f64, gains: &Gains) -> Vec<Rgb> {
+        let step = 1.0 / t.fps as f64;
+        let m = (half / step).floor() as i32;
+        let (mut acc, mut total, mut g) = (vec![[0f32; 3]; t.cells()], 0.0, Vec::new());
+        if m < 1 {
+            sample_cells(&t.frames, t.cells(), t.fps, at, gains, &mut acc);
+            return acc;
+        }
+        for i in -m..=m {
+            let w = (1.0 - i.abs() as f64 * step / half) as f32;
+            if w > 0.0 {
+                sample_cells(&t.frames, t.cells(), t.fps, at + i as f64 * step, gains, &mut g);
+                acc.iter_mut().zip(&g).for_each(|(a, c)| (0..3).for_each(|ch| a[ch] += c[ch] * w));
+                total += w;
+            }
+        }
+        acc.iter().map(|a| a.map(|v| v / total)).collect()
+    }
+
+    /// Counterexamples to "a damaged file is refused", fixed: a header cut
+    /// after 25 bytes and an empty film on a grid without cells both crashed `load`.
+    #[test]
+    fn a_cut_header_and_an_empty_grid_are_refused() {
+        let p = tmp();
+        Track { fps: 24.0, cols: 2, rows: 2, frames: vec![9; 24], ..Track::default() }.save(&p).unwrap();
+        let good = std::fs::read(&p).unwrap();
+        // No cells and no frames: nothing to divide the film by.
+        Track { fps: 24.0, cols: 2, rows: 2, ..Track::default() }.save(&p).unwrap();
+        let mut no_cells = std::fs::read(&p).unwrap();
+        no_cells[10] = 0;
+        for bytes in [&good[..25], &no_cells[..]] {
+            std::fs::write(&p, bytes).unwrap();
+            assert!(Track::load(&p).is_err());
+        }
+        std::fs::remove_file(&p).ok();
+    }
+
+    proptest! {
+        /// Invariant: a Track read back is the Track written (the differences
+        /// between frames undo exactly), and what `load` measures is in range.
+        #[test]
+        fn a_saved_track_loads_as_it_was(t in tracks()) {
+            let p = tmp();
+            t.save(&p).unwrap();
+            let l = Track::load(&p);
+            std::fs::remove_file(&p).ok();
+            let l = l.unwrap();
+            prop_assert_eq!((l.fps, l.cols, l.rows, l.source_size, &l.source), (t.fps, t.cols, t.rows, t.source_size, &t.source));
+            prop_assert_eq!((l.edge_cols, l.edge_rows, &l.frames, &l.edges), (t.edge_cols, t.edge_rows, &t.frames, &t.edges));
+            prop_assert!((1.0..=3.0).contains(&l.exposure));
+            prop_assert!(l.cuts.is_sorted() && l.cuts.iter().all(|c| (0.0..=l.duration()).contains(c)));
+            prop_assert!(l.flash_gains.is_empty() || l.flash_gains.len() == l.frame_count());
+            prop_assert!(l.flash_gains.iter().all(|g| *g > 0.0 && *g <= 1.0), "{:?}", l.flash_gains);
+        }
+
+        /// Invariant: a damaged file is refused, or plays; it never brings the player down.
+        #[test]
+        fn a_damaged_track_is_refused_or_plays(
+            t in tracks(),
+            keep in any::<prop::sample::Index>(),
+            damage in prop::collection::vec((any::<prop::sample::Index>(), prop_oneof![Just(0u8), Just(255), any::<u8>()]), 0..4),
+        ) {
+            let p = tmp();
+            t.save(&p).unwrap();
+            let mut bytes = std::fs::read(&p).unwrap();
+            for (at, v) in damage {
+                let at = at.index(bytes.len().min(48));
+                bytes[at] = v;
+            }
+            bytes.truncate(keep.index(bytes.len() + 1));
+            std::fs::write(&p, &bytes).unwrap();
+            let l = Track::load(&p);
+            std::fs::remove_file(&p).ok();
+            if let Ok(l) = l {
+                let mut out = Vec::new();
+                l.sample_for_lights(0.5, Some(0.25), l.has_edges(), 0.5, &mut out);
+                l.barcode(4);
+                l.brightness(1.0);
+            }
+        }
+
+        /// Invariant: at any time, even a senseless one, each cell gets a color between the film's own.
+        #[test]
+        fn a_sample_is_a_color_per_cell_within_the_film(
+            t in tracks(),
+            at in prop_oneof![-10f64..100.0, Just(f64::NAN), Just(f64::INFINITY), Just(f64::NEG_INFINITY)],
+            half in prop::option::of(0f64..1.0),
+            edges: bool,
+        ) {
+            let mut out = Vec::new();
+            t.sample_for_lights(at, half, edges, 0.0, &mut out);
+            let data = if edges { &t.edges } else { &t.frames };
+            prop_assert_eq!(out.len(), if edges { t.edge_cells() } else { t.cells() });
+            let lo = data.iter().min().map_or(0.0, |v| srgb_to_linear(*v));
+            let hi = data.iter().max().map_or(0.0, |v| srgb_to_linear(*v));
+            prop_assert!(out.iter().flatten().all(|v| *v >= lo - 1e-4 && *v <= hi + 1e-4), "{out:?} outside {lo}..{hi}");
+        }
+
+        /// Centered smoothing reads each frame once; it gives what its definition gives.
+        #[test]
+        fn centered_smoothing_is_the_triangle_average_of_plain_samples(
+            t in tracks(), at in -1f64..10.0, half in 0f64..0.5, guard in 0f32..=1.0,
+        ) {
+            let mut out = Vec::new();
+            t.sample_for_lights(at, Some(half), false, guard, &mut out);
+            let slow = centered_by_definition(&t, at, half, &Gains { gains: &t.flash_gains, guard });
+            prop_assert_eq!(out.len(), slow.len());
+            for (a, b) in out.iter().flatten().zip(slow.iter().flatten()) {
+                prop_assert!((a - b).abs() < 1e-4, "{out:?} {slow:?}");
+            }
+        }
+
+        /// Invariant: the nearest cut is the nearest cut.
+        #[test]
+        fn the_nearest_cut_is_the_nearest(mut cuts in prop::collection::vec(0f64..1000.0, 0..20), t in -10f64..1100.0) {
+            cuts.sort_by(f64::total_cmp);
+            let nearest = cuts.iter().map(|c| (c - t).abs()).min_by(f64::total_cmp);
+            prop_assert_eq!(Track { cuts, ..Track::default() }.to_nearest_cut(t), nearest);
+        }
     }
 }

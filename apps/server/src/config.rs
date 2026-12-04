@@ -212,7 +212,9 @@ impl Config {
     pub fn local_path(&self, jellyfin_path: &str) -> PathBuf {
         let libs = self.libraries.iter().map(|l| (&l.jellyfin, &l.path));
         for (from, to) in libs.chain(self.path_map.iter().map(|m| (&m.from, &m.to))) {
-            if let Some(rest) = jellyfin_path.strip_prefix(from.as_str()) {
+            // A whole folder name: `/media/movies` is not the start of `/media/movies-4k/…`.
+            let whole = |rest: &str| rest.is_empty() || rest.starts_with(['/', '\\']) || from.ends_with(['/', '\\']);
+            if let Some(rest) = jellyfin_path.strip_prefix(from.as_str()).filter(|r| !from.is_empty() && whole(r)) {
                 return PathBuf::from(format!("{to}{rest}"));
             }
         }
@@ -248,5 +250,29 @@ mod tests {
             ..c
         };
         assert_eq!(c.local_path("/media/tv/Lost/s01e01.mkv"), PathBuf::from("/data/tv/Lost/s01e01.mkv"));
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Invariant (a counterexample fixed: `/media/movies` used to claim
+        /// `/media/movies-4k/…` too): a Library maps the paths inside its folder, and only those.
+        #[test]
+        fn a_library_maps_only_its_own_folder(
+            folder in "/[a-z]{1,6}(/[a-z]{1,6}){0,2}", sibling in "[a-z0-9-]{1,5}", rest in "(/[a-z]{1,6}){1,3}\\.mkv",
+        ) {
+            let libraries = vec![Library { name: String::new(), jellyfin: folder.clone(), path: "/data".into() }];
+            let c = Config { libraries, ..Default::default() };
+            prop_assert_eq!(c.local_path(&format!("{folder}{rest}")), PathBuf::from(format!("/data{rest}")));
+            let other = format!("{folder}{sibling}{rest}");
+            prop_assert_eq!(c.local_path(&other), PathBuf::from(&other));
+        }
+
+        /// Invariant: a window and the same one turned around share no minute of the day, and miss none.
+        #[test]
+        fn a_window_and_its_reverse_split_the_day(start in 0u32..1440, end in 0u32..1440, minute in 0u32..1440) {
+            prop_assume!(start != end);
+            prop_assert_ne!(Window { start, end }.contains(minute), Window { start: end, end: start }.contains(minute));
+        }
     }
 }

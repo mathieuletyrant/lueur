@@ -261,11 +261,12 @@ fn unix_now() -> f64 {
 pub fn parse_iso8601(s: &str) -> Option<f64> {
     let s = s.trim().trim_end_matches('Z');
     let (date, time) = s.split_once('T')?;
-    let mut d = date.split('-').map(|x| x.parse::<i64>());
+    // Parsed as 32 bits, so no date overflows the 64 the seconds are counted in.
+    let mut d = date.split('-').map(|x| x.parse::<i32>().map(i64::from));
     let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
     let time = time.split(['+']).next()?;
     let mut t = time.split(':');
-    let (hh, mm) = (t.next()?.parse::<i64>().ok()?, t.next()?.parse::<i64>().ok()?);
+    let (hh, mm) = (i64::from(t.next()?.parse::<i32>().ok()?), i64::from(t.next()?.parse::<i32>().ok()?));
     let ss: f64 = t.next()?.parse().ok()?;
     // Days since 1970 (Howard Hinnant's algorithm).
     let y2 = if m <= 2 { y - 1 } else { y };
@@ -287,5 +288,32 @@ mod tests {
         assert_eq!(parse_iso8601("1970-01-01T00:00:00Z"), Some(0.0));
         let t = parse_iso8601("2026-11-02T20:15:30.5000000Z").unwrap();
         assert!((t - 1_793_650_530.5).abs() < 1e-6, "{t}");
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Invariant: a date is the seconds since 1970 the calendar says (the days counted one by one).
+        #[test]
+        fn a_date_is_its_seconds_since_1970(
+            (y, m, d) in (1970i64..2400, 1i64..=12, 1i64..=28), (h, min, s) in (0i64..24, 0i64..60, 0i64..60),
+        ) {
+            let leap = |y: i64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+            let month = |m: i64| match m {
+                2 => 28 + leap(y) as i64,
+                4 | 6 | 9 | 11 => 30,
+                _ => 31,
+            };
+            let days = (1970..y).map(|y| 365 + leap(y) as i64).sum::<i64>() + (1..m).map(month).sum::<i64>() + d - 1;
+            let text = format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}.0000000Z");
+            prop_assert_eq!(parse_iso8601(&text), Some((days * 86_400 + h * 3600 + min * 60 + s) as f64));
+        }
+
+        /// Invariant (a counterexample fixed: a 19-digit year overflowed):
+        /// whatever Jellyfin sends as a date is read or refused.
+        #[test]
+        fn any_date_is_read_or_refused(text in "[0-9]{1,19}-[0-9]{1,19}-[0-9]{1,19}T[0-9]{1,19}:[0-9]{1,19}:[0-9.]{1,10}Z?|\\PC*") {
+            parse_iso8601(&text);
+        }
     }
 }

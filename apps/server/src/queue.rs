@@ -48,8 +48,8 @@ pub struct ScanResult {
 
 /// Queues an Analysis for every video of `libraries` without an up-to-date
 /// Track, and deletes the Orphan Tracks: those of videos that are gone,
-/// excluded or outside the Libraries. Deletes nothing when a Library can't be read (an
-/// unmounted disk would otherwise wipe the Store).
+/// excluded or outside the Libraries. Deletes nothing when a Library can't be read or is
+/// empty (an unmounted disk would otherwise wipe the Store).
 pub fn scan(cfg: &Config, q: &Arc<Queue>) -> ScanResult {
     let store = cfg.store.as_path();
     let videos: Vec<PathBuf> = library_videos(cfg).into_iter().flat_map(|(_, v)| v).collect();
@@ -62,7 +62,9 @@ pub fn scan(cfg: &Config, q: &Arc<Queue>) -> ScanResult {
             r.queued += 1;
         }
     }
-    if cfg.libraries.is_empty() || !cfg.libraries.iter().all(|l| Path::new(&l.path).is_dir()) {
+    // An unmounted disk leaves its mount point behind, an empty folder: not readable either.
+    let readable = |l: &Library| std::fs::read_dir(&l.path).is_ok_and(|mut d| d.next().is_some());
+    if cfg.libraries.is_empty() || !cfg.libraries.iter().all(readable) {
         return r;
     }
     let keep: HashSet<PathBuf> = videos.iter().map(|v| track::track_path(store, v)).collect();
@@ -354,6 +356,11 @@ mod tests {
 
         // A Library that can't be read: nothing is deleted.
         let r = scan(&cfg(vec![library(&lib), library(&root.join("unmounted"))], vec![]), &q);
+        assert_eq!(r.removed, 0);
+        assert!(orphan.exists());
+        // Nor an empty one, which is what an unmounted disk looks like.
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        let r = scan(&cfg(vec![library(&lib), library(&root.join("empty"))], vec![]), &q);
         assert_eq!(r.removed, 0);
         assert!(orphan.exists());
 

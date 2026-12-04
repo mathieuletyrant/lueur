@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d4910835f3c5fc9ec4b65c12479e8dc1de3a428d48f322a7b2d12bd884ffeff8 # shrinks to t = Track { fps: 1.0, cols: 1, rows: 1, source_size: 0, source: "", frames: [], edge_cols: 0, edge_rows: 0, edges: [], exposure: 0.0, cuts: [], flash_gains: [] }
+cc a134353ed5d38e7e93c7127f8ea0254db1627121c1f59a4a188f724b65f0bd55 # shrinks to t = Track { fps: 1.0, cols: 1, rows: 1, source_size: 0, source: "", frames: [], edge_cols: 0, edge_rows: 0, edges: [], exposure: 0.0, cuts: [], flash_gains: [] }, keep = Index(0), damage = []

@@ -29,9 +29,6 @@
 
 body {
   overflow-x: clip;
-}
-
-body {
   background: radial-gradient(120% 60% at 50% -10%, rgb(255 179 92 / 0.06), transparent 60%), #09090b;
   background-attachment: fixed;
   color: var(--color-zinc-100);
