@@ -172,7 +172,6 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[] = []) {
 /** Polls `fn` every `ms` while the tab is visible. */
 export function usePoll<T>(fn: () => Promise<T>, ms: number) {
   const [data, setData] = useState<T>();
-  const [error, setError] = useState<string>();
   const fnRef = useRef(fn);
   fnRef.current = fn;
   useEffect(() => {
@@ -182,12 +181,10 @@ export function usePoll<T>(fn: () => Promise<T>, ms: number) {
       if (!document.hidden) {
         try {
           const d = await fnRef.current();
-          if (alive) {
-            setData(d);
-            setError(undefined);
-          }
-        } catch (e) {
-          if (alive) setError((e as Error).message);
+          // The same answer keeps the same object: nothing renders again while nothing changes.
+          if (alive) setData((prev) => (JSON.stringify(prev) === JSON.stringify(d) ? prev : d));
+        } catch {
+          // The next poll tries again.
         }
       }
       if (alive) timer = window.setTimeout(tick, ms);
@@ -198,7 +195,7 @@ export function usePoll<T>(fn: () => Promise<T>, ms: number) {
       clearTimeout(timer);
     };
   }, [ms]);
-  return { data, error };
+  return { data };
 }
 
 /** Calls `fn` once input settles for `ms`: one request per slider pause, not per pixel. */

@@ -83,5 +83,3 @@ export function JellyfinStep({ n, done }: { n: number; done: boolean }) {
     </Step>
   );
 }
-
-/* ------------------------------------------------------------- Libraries */

@@ -72,7 +72,7 @@ pub async fn discover() -> Vec<Found> {
         let r: Vec<Entry> = http().get("https://discovery.meethue.com").send().await.ok()?.json().await.ok()?;
         Some(r.into_iter().map(|e| (e.internalipaddress, Some(e.id))).collect::<Vec<_>>())
     };
-    let mdns = tokio::task::spawn_blocking(|| mdns(Duration::from_secs(3)));
+    let mdns = tokio::task::spawn_blocking(|| mdns("_hue._tcp.local.", "bridgeid", Duration::from_secs(3)));
     let (cloud, mdns) = tokio::join!(cloud, mdns);
     let mut by_ip: BTreeMap<String, Option<String>> = BTreeMap::new();
     for (ip, id) in cloud.unwrap_or_default().into_iter().chain(mdns.unwrap_or_default()) {
@@ -102,11 +102,12 @@ pub async fn discover() -> Vec<Found> {
     found
 }
 
-fn mdns(wait: Duration) -> Vec<(String, Option<String>)> {
+/// The addresses announcing `service` over mDNS within `wait`, each with its `property` (lowercase).
+pub fn mdns(service: &str, property: &str, wait: Duration) -> Vec<(String, Option<String>)> {
     let Ok(d) = mdns_sd::ServiceDaemon::new() else {
         return vec![];
     };
-    let Ok(rx) = d.browse("_hue._tcp.local.") else {
+    let Ok(rx) = d.browse(service) else {
         return vec![];
     };
     let end = std::time::Instant::now() + wait;
@@ -114,7 +115,7 @@ fn mdns(wait: Duration) -> Vec<(String, Option<String>)> {
     while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
         let Ok(ev) = rx.recv_timeout(left) else { break };
         if let mdns_sd::ServiceEvent::ServiceResolved(s) = ev {
-            let id = s.get_property_val_str("bridgeid").map(str::to_lowercase);
+            let id = s.get_property_val_str(property).map(str::to_lowercase);
             out.extend(s.get_addresses_v4().into_iter().map(|ip| (ip.to_string(), id.clone())));
         }
     }
@@ -349,5 +350,21 @@ mod tests {
         assert_eq!(&b[16..52], id.as_bytes());
         assert_eq!(&b[52..59], &[0, 0xff, 0xff, 0, 0, 0, 0]);
         assert_eq!(&b[59..66], &[3, 0, 0, 0, 0, 0xff, 0xff]);
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Invariant: a HueStream packet is 52 bytes and 7 per channel, 20
+        /// channels at most (the bridge's limit), whatever the colors.
+        #[test]
+        fn a_huestream_packet_is_seven_bytes_per_channel(
+            colors in prop::collection::vec(any::<(u8, [f32; 3])>(), 0..40), seq: u8,
+        ) {
+            let mut b = Vec::new();
+            encode(&mut b, "1a8d99cc-967b-44f2-9202-43f976c0fa6b", seq, &colors);
+            prop_assert_eq!(b.len(), 52 + 7 * colors.len().min(20));
+            prop_assert_eq!(b[11], seq);
+        }
     }
 }

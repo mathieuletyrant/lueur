@@ -12,7 +12,8 @@ export function LibrariesStep({ n, done, locked }: { n: number; done: boolean; l
   const { cfg, patch } = useApp();
   const [open, setOpen] = useState(!done);
   const jf = useLoad(() => (locked ? Promise.resolve([]) : api.jellyfinLibraries()), [locked, cfg.jellyfin.url]);
-  const stats = useLoad(api.libraries, [cfg.libraries]);
+  // By value: any other setting saved hands out a new array, and walking the Libraries again is slow.
+  const stats = useLoad(api.libraries, [JSON.stringify(cfg.libraries)]);
   const [rows, setRows] = useState<Record<string, { on: boolean; path: string; name: string }>>({});
   const [picking, setPicking] = useState<string>();
   const [saving, setSaving] = useState(false);

@@ -49,8 +49,6 @@ export function Step({
   );
 }
 
-/* ---------------------------------------------------------------- Bridge */
-
 export function Choice({
   selected,
   onClick,

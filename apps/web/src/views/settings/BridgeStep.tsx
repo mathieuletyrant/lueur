@@ -179,5 +179,3 @@ function Pairing({ host, onDone, onCancel }: { host: string; onDone: () => void;
     </div>
   );
 }
-
-/* ------------------------------------------------------------------ Area */

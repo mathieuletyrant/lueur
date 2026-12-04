@@ -272,9 +272,7 @@ fn run(video: &Path, opts: &Options, hw: HwAccel) -> Result<(Track, Stats)> {
         edge_cols: opts.edge_cols,
         edge_rows: opts.edge_rows,
         edges,
-        exposure: 1.0,
-        cuts: Vec::new(),
-        flash_gains: Vec::new(),
+        ..Track::default()
     };
     Ok((track, Stats { elapsed: start.elapsed().as_secs_f64(), hwaccel: hw }))
 }
@@ -428,6 +426,23 @@ fn average(px: &[u8], xs: std::ops::Range<usize>, ys: std::ops::Range<usize>) ->
 const GREY_WEIGHT: f32 = 0.25;
 
 #[cfg(test)]
+pub fn bench_frame(px: &[u8]) -> usize {
+    let mut bars = Bars::new(48);
+    let (mut frames, mut edges) = (Vec::new(), Vec::new());
+    let crop = bars.update(px);
+    grid(px, crop, 16, 9, &mut frames);
+    edge_cells(px, crop, 64, 36, &mut edges);
+    frames.len() + edges.len()
+}
+
+#[cfg(test)]
+pub fn bench_hdr(wide: &[u8]) -> u8 {
+    let mut out = vec![0u8; SAMPLE_W * SAMPLE_H * 3];
+    hdr_frame(wide, &mut out);
+    out[0]
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -527,5 +542,115 @@ mod tests {
         let mut grid_out = Vec::new();
         grid(&f, crop, 16, 9, &mut grid_out);
         assert!(grid_out[7 * 3 + 2] > 200, "{:?}", &grid_out[21..24]);
+    }
+
+    use proptest::prelude::*;
+
+    /// Invariant, proven by going through every case (any side of the sample,
+    /// any count a Track can hold): the parts of a side are never empty, never
+    /// leave it, and tile it when there is a pixel for each.
+    #[test]
+    fn parts_are_never_empty_stay_inside_and_tile() {
+        for start in [0, 7] {
+            for len in 1..=SAMPLE_W {
+                let end = start + len;
+                for n in 1..=255 {
+                    let mut next = start;
+                    for i in 0..n {
+                        let p = part(start, end, i, n);
+                        assert!(p.start < p.end && p.start >= start && p.end <= end, "{start}..{end} {i}/{n}: {p:?}");
+                        if n <= len {
+                            assert_eq!(p.start, next, "{start}..{end} {i}/{n}");
+                            next = p.end;
+                        }
+                    }
+                    assert!(n > len || next == end, "{start}..{end} in {n}");
+                }
+            }
+        }
+    }
+
+    /// A frame at level `v`, with black bars of these sizes around it.
+    fn boxed([top, bottom, left, right]: [usize; 4], v: u8) -> Vec<u8> {
+        let mut f = vec![0u8; SAMPLE_W * SAMPLE_H * 3];
+        for y in top..SAMPLE_H.saturating_sub(bottom) {
+            for x in left..SAMPLE_W.saturating_sub(right) {
+                f[(y * SAMPLE_W + x) * 3..][..3].fill(v);
+            }
+        }
+        f
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Invariant: whatever the frames, the bars leave a picture (at least
+        /// 40 % of each side), so the grid and the Edges always have pixels to read.
+        #[test]
+        fn the_bars_always_leave_a_picture(
+            frames in prop::collection::vec(([0usize..50, 0usize..50, 0usize..80, 0usize..80], any::<u8>()), 1..10),
+            hold in 1u32..4,
+        ) {
+            let mut bars = Bars::new(hold);
+            for (sides, v) in frames {
+                let f = boxed(sides, v);
+                let crop = bars.update(&f);
+                prop_assert!(crop.top + crop.bottom <= SAMPLE_H * 6 / 10, "{crop:?}");
+                prop_assert!(crop.left + crop.right <= SAMPLE_W * 6 / 10, "{crop:?}");
+                let (mut g, mut e) = (Vec::new(), Vec::new());
+                grid(&f, crop, 16, 9, &mut g);
+                edge_cells(&f, crop, 64, 36, &mut e);
+                prop_assert_eq!((g.len(), e.len()), (16 * 9 * 3, 2 * (64 + 36) * 3));
+            }
+        }
+
+        /// Invariant: a bar only grows after `hold` frames, and gives way at once.
+        #[test]
+        fn a_bar_shrinks_at_once_and_grows_only_after_the_hold(bar in 1usize..21, hold in 2u32..6) {
+            let mut bars = Bars::new(hold);
+            for _ in 1..hold {
+                prop_assert_eq!(bars.update(&boxed([bar, 0, 0, 0], 200)).top, 0);
+            }
+            prop_assert_eq!(bars.update(&boxed([bar, 0, 0, 0], 200)).top, bar);
+            prop_assert_eq!(bars.update(&boxed([0; 4], 200)).top, 0);
+        }
+    }
+
+    proptest! {
+        /// Invariant: an area of one color reads as that color.
+        #[test]
+        fn a_plain_area_reads_as_its_color(c: [u8; 3], x in 0usize..100, y in 0usize..60) {
+            let f = c.repeat(SAMPLE_W * SAMPLE_H);
+            prop_assert_eq!(average(&f, x..x + 20, y..y + 10), c);
+        }
+
+        /// e714ce3 (AV1 on the GPU): ffmpeg's own AV1 decoder exactly on VA-API,
+        /// named before the input; cover pictures skipped whatever the rest.
+        #[test]
+        fn av1_gets_ffmpeg_own_decoder_only_on_vaapi(
+            hw in prop::sample::select(vec![HwAccel::Vaapi, HwAccel::Qsv, HwAccel::Videotoolbox, HwAccel::None]),
+            codec in prop::option::of(prop::sample::select(vec!["av1", "hevc", "h264", "vp9"])),
+            hdr: bool,
+            threads in 0u32..8,
+        ) {
+            let opts = Options { threads, ..crate::analyze_options() };
+            let a = ffmpeg_args(Path::new("f.mkv"), &opts, hw, &Probe { codec: codec.map(String::from), hdr });
+            let input = a.iter().position(|x| x == "-i").unwrap();
+            let decoder = a.iter().position(|x| x == "-c:v");
+            prop_assert_eq!(decoder.is_some(), hw == HwAccel::Vaapi && codec == Some("av1"));
+            prop_assert!(decoder.is_none_or(|c| c < input && a[c + 1] == "av1"));
+            prop_assert_eq!(&a[input + 1], "f.mkv");
+            prop_assert!(a.windows(2).any(|w| w == ["-map", "0:V:0"]));
+            let pixels = if hdr { "rgb48le" } else { "rgb24" };
+            prop_assert!(a.windows(2).any(|w| w == ["-pix_fmt", pixels]));
+            prop_assert_eq!(a.iter().filter(|x| *x == "-vf").count(), 1);
+        }
+
+        /// Invariant: whatever ffprobe prints, the probe reads it.
+        #[test]
+        fn any_ffprobe_output_is_read(text in "\\PC*|(codec_name|color_transfer)=[a-z0-9]{0,9}\n{0,2}") {
+            let p = parse_probe(&text);
+            prop_assert!(p.codec.is_none_or(|c| !c.is_empty()));
+        }
     }
 }

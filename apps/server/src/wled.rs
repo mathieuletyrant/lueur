@@ -7,6 +7,7 @@ use crate::hue::{Channel, Position};
 use crate::lights::Sink;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::time::Duration;
 use tokio::net::UdpSocket;
 
@@ -52,35 +53,13 @@ pub async fn info(host: &str) -> Result<Found> {
 
 /// WLED controllers on the network: they announce themselves over mDNS.
 pub async fn discover() -> Vec<Found> {
-    let hosts = tokio::task::spawn_blocking(|| mdns(Duration::from_secs(3))).await.unwrap_or_default();
+    let search = || crate::hue::mdns("_wled._tcp.local.", "", Duration::from_secs(3));
+    let hosts: BTreeSet<String> = tokio::task::spawn_blocking(search).await.unwrap_or_default().into_iter().map(|h| h.0).collect();
     let mut found = Vec::new();
     for host in hosts {
         found.extend(info(&host).await.ok());
     }
     found
-}
-
-fn mdns(wait: Duration) -> Vec<String> {
-    let Ok(daemon) = mdns_sd::ServiceDaemon::new() else {
-        return vec![];
-    };
-    let Ok(rx) = daemon.browse("_wled._tcp.local.") else {
-        return vec![];
-    };
-    let end = std::time::Instant::now() + wait;
-    let mut hosts = Vec::new();
-    while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
-        let Ok(event) = rx.recv_timeout(left) else { break };
-        if let mdns_sd::ServiceEvent::ServiceResolved(service) = event {
-            for ip in service.get_addresses_v4() {
-                if !hosts.contains(&ip.to_string()) {
-                    hosts.push(ip.to_string());
-                }
-            }
-        }
-    }
-    daemon.shutdown().ok();
-    hosts
 }
 
 /// One Channel per LED, in wiring order, placed on the screen edge it sits
@@ -214,5 +193,42 @@ mod tests {
         // A gamma-encoded strip gets brighter bytes for the same light.
         encode(&mut b, &[(0, [0.5; 3])], 2.0);
         assert_eq!(b[10], 180);
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Invariant: a Strip's LEDs are numbered in wiring order and all sit
+        /// on the screen's border; only an empty or too long Strip is refused.
+        #[test]
+        fn leds_are_numbered_in_wiring_order_on_the_border(
+            sides in [0u16..100, 0u16..100, 0u16..100, 0u16..100],
+            start in prop::sample::select(vec![Corner::BottomLeft, Corner::TopLeft, Corner::TopRight, Corner::BottomRight]),
+            clockwise: bool,
+        ) {
+            let [left, top, right, bottom] = sides;
+            let total = sides.iter().sum::<u16>() as usize;
+            match channels(&WledConfig { start, clockwise, left, top, right, bottom, ..Default::default() }) {
+                Err(_) => prop_assert!(total == 0 || total > 256),
+                Ok(leds) => {
+                    prop_assert_eq!(leds.len(), total);
+                    for (i, led) in leds.iter().enumerate() {
+                        let (x, z) = (led.position.x, led.position.z);
+                        prop_assert_eq!(led.channel_id as usize, i);
+                        prop_assert!(x.abs() <= 1.0 && z.abs() <= 1.0 && (x.abs() == 1.0 || z.abs() == 1.0), "{x} {z}");
+                    }
+                }
+            }
+        }
+
+        /// Invariant: a DDP packet is its 10-byte header and 3 bytes per LED, whatever the colors.
+        #[test]
+        fn a_ddp_packet_is_three_bytes_per_led(colors in prop::collection::vec(any::<[f32; 3]>(), 0..256), gamma: f32) {
+            let colors: Vec<(u8, Rgb)> = colors.into_iter().map(|c| (0, c)).collect();
+            let mut b = Vec::new();
+            encode(&mut b, &colors, gamma);
+            prop_assert_eq!(b.len(), 10 + 3 * colors.len());
+            prop_assert_eq!(u16::from_be_bytes([b[8], b[9]]) as usize, 3 * colors.len());
+        }
     }
 }

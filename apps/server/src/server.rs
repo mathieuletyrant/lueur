@@ -203,17 +203,17 @@ fn public(cfg: &Config) -> Value {
 
 /// JSON merge patch (RFC 7396): objects merge, `null` removes, the rest replaces.
 fn merge(a: &mut Value, b: Value) {
-    match (a, b) {
-        (Value::Object(a), Value::Object(b)) => {
-            for (k, v) in b {
-                if v.is_null() {
-                    a.remove(&k);
-                } else {
-                    merge(a.entry(k).or_insert(Value::Null), v);
-                }
-            }
+    let Value::Object(b) = b else { return *a = b };
+    // An object patched over anything else starts from an empty one: its nulls remove nothing, and don't stay.
+    if !a.is_object() {
+        *a = json!({});
+    }
+    for (k, v) in b {
+        if v.is_null() {
+            a.as_object_mut().unwrap().remove(&k);
+        } else {
+            merge(&mut a[k], v);
         }
-        (a, b) => *a = b,
     }
 }
 
@@ -476,7 +476,8 @@ async fn analyze(State(app): State<Arc<App>>, Json(r): Json<AnalyzeReq>) -> Res 
 impl App {
     /// Only files inside a Library: the API has no auth.
     fn library_video(&self, p: &Path) -> Result<(), ApiError> {
-        let inside = self.config().libraries.iter().any(|l| p.starts_with(&l.path));
+        // Every path starts with an empty one: a Library without a folder holds nothing.
+        let inside = self.config().libraries.iter().any(|l| !l.path.is_empty() && p.starts_with(&l.path));
         if !inside || !p.is_file() || p.components().any(|c| c == std::path::Component::ParentDir) {
             return Err(bad("not a video of a Library"));
         }
@@ -674,8 +675,16 @@ struct Web;
 /// The built UI; unknown paths get `index.html` (client-side views).
 async fn web(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
-    match Web::get(path).or_else(|| Web::get("index.html")) {
-        Some(f) => ([(header::CONTENT_TYPE, f.metadata.mimetype().to_string())], f.data).into_response(),
+    // Vite names the files under assets/ after their content: the browser keeps them for good.
+    let (file, cache) = match Web::get(path) {
+        Some(f) if path.starts_with("assets/") => (Some(f), "public, max-age=31536000, immutable"),
+        f => (f.or_else(|| Web::get("index.html")), "no-cache"),
+    };
+    match file {
+        Some(f) => {
+            let kind = f.metadata.mimetype().to_string();
+            ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, cache.into())], f.data).into_response()
+        }
         None => (StatusCode::NOT_FOUND, "UI not built: run `pnpm build` first").into_response(),
     }
 }
@@ -697,5 +706,33 @@ mod tests {
         assert_eq!(f.matches(":d=2[s").count() + f.matches("hstack[s").count(), 30);
         assert!(f.starts_with("color=red:s=1920x1080:r=30:d=2[s0];"));
         assert!(f.contains("[s29]concat=n=30:v=1:a=0,"));
+    }
+
+    use proptest::prelude::*;
+
+    fn any_json() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![Just(Value::Null), any::<bool>().prop_map(Value::from), any::<i8>().prop_map(Value::from)];
+        leaf.prop_recursive(3, 16, 3, |inner| {
+            prop::collection::btree_map("[a-c]", inner, 0..4).prop_map(|m| Value::Object(m.into_iter().collect()))
+        })
+    }
+
+    proptest! {
+        /// Invariant, RFC 7396 (a counterexample fixed: `{"a": {"b": null}}`
+        /// over `{}` used to leave the null in): patching twice is patching
+        /// once, and an empty patch changes nothing.
+        #[test]
+        fn a_merge_patch_applied_twice_is_applied_once(a in any_json(), patch in any_json()) {
+            let mut once = a.clone();
+            merge(&mut once, patch.clone());
+            let mut twice = once.clone();
+            merge(&mut twice, patch);
+            prop_assert_eq!(&once, &twice);
+            if a.is_object() {
+                let mut same = a.clone();
+                merge(&mut same, json!({}));
+                prop_assert_eq!(same, a);
+            }
+        }
     }
 }

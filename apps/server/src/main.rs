@@ -1,4 +1,6 @@
 mod analyze;
+#[cfg(test)]
+mod bench;
 mod clock;
 mod color;
 mod config;
@@ -111,7 +113,8 @@ fn cmd_analyze(
     }
     println!("Analyzing {} file(s)…", todo.len());
     let q = queue::Queue::new(store.to_path_buf(), opts, jobs);
-    q.set_limits(limits);
+    // Asked for now: outside the analysis window, these would wait for ever.
+    q.set_limits(config::AnalysisConfig { window: None, ..limits });
     for f in todo {
         q.push(f);
     }
