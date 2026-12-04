@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.2](https://github.com/mathieuletyrant/lueur/compare/v0.23.1...v0.23.2) (2026-12-04)
+
+
+### 🐛 Fixes
+
+* counterexamples found by property tests, faster Track loading ([#44](https://github.com/mathieuletyrant/lueur/issues/44)) ([3c3744c](https://github.com/mathieuletyrant/lueur/commit/3c3744c337a3299601d597a254de1bbd2a54846e))
+
 ## [0.23.1](https://github.com/mathieuletyrant/lueur/compare/v0.23.0...v0.23.1) (2026-11-17)
 
 
