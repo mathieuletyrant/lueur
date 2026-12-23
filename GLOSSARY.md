@@ -16,6 +16,14 @@ _Avoid_: Linking, registration
 A Hue entertainment area: the set of lights lueur drives during playback.
 _Avoid_: Room, zone, group, entertainment configuration
 
+**Room**:
+A TV: the Jellyfin device that plays on it, the Area around it, and its own Look and Sync offset. Only needed with several TVs.
+_Avoid_: Zone, profile, setup
+
+**Turn**:
+A Room's hold on the lights: the Bridge streams to one Area at a time, so Rooms take turns, the first to play, by priority, or given by hand.
+_Avoid_: Lock, slot
+
 **Channel**:
 One positioned light slot inside an Area, colored from the matching part of the screen.
 _Avoid_: Light, bulb

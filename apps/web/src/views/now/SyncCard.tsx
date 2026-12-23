@@ -7,12 +7,12 @@ const STEP = 100;
 
 /** How the lights follow the picture: the offset, and how the clock locks on Jellyfin. */
 export function SyncCard() {
-  const { cfg, patch, status } = useApp();
-  const [offset, setOffset] = useState(cfg.look.offset_ms);
+  const { cfg, patch, look, patchLook, status } = useApp();
+  const [offset, setOffset] = useState(look.offset_ms);
   const [sync, setSync] = useState(cfg.sync);
   const [error, setError] = useState<string>();
   const report = (p: Promise<unknown>) => p.then(() => setError(undefined), (e: Error) => setError(e.message));
-  const saveOffset = useDebounced((v: number) => report(patch({ look: { offset_ms: v } })));
+  const saveOffset = useDebounced((v: number) => report(patchLook({ offset_ms: v })));
   // Sync settings restart the player: wait for the slider to rest.
   const saveSync = useDebounced((v: typeof sync) => report(patch({ sync: v })), 600);
 

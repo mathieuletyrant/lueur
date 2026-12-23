@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { api, useLoad, usePoll } from "./api";
 import { BottomTabs } from "./components/layout/BottomTabs";
 import { TopBar } from "./components/layout/TopBar";
-import { AppCtx, type Ctx, setupSteps, type View, views } from "./context";
+import { AppCtx, type Ctx, roomIds, setupSteps, type View, views } from "./context";
 import { Alert } from "./ui";
 import { LibraryView } from "./views/library";
 import { LookView } from "./views/look";
@@ -17,6 +17,7 @@ const fromHash = (): View => {
 
 export default function App() {
   const [view, setView] = useState<View>(fromHash);
+  const [picked, setPicked] = useState<string>();
   const config = useLoad(api.config);
   const { data: status } = usePoll(api.status, view === "now" ? 400 : 1500);
 
@@ -45,16 +46,28 @@ export default function App() {
 
   const cfg = config.data;
   const steps = Object.values(setupSteps(cfg, status));
+  // The room picked, else the one whose lights are in use.
+  const ids = roomIds(cfg);
+  const room = [picked, status?.player.room].find((id) => id && ids.includes(id)) ?? ids[0] ?? "";
+  const patch = async (p: unknown) => {
+    const c = await api.patch(p);
+    config.setData(c);
+    return c;
+  };
   const ctx: Ctx = {
     cfg,
     status,
+    room,
+    setRoom: setPicked,
+    look: room ? cfg.rooms[room].look : cfg.look,
+    patchLook: (look) => {
+      // Another room starting to play must not change the page under a slider.
+      setPicked(room);
+      return patch(room ? { rooms: { [room]: { look } } } : { look });
+    },
     go,
     reloadConfig: config.reload,
-    patch: async (p) => {
-      const c = await api.patch(p);
-      config.setData(c);
-      return c;
-    },
+    patch,
   };
   const setupDone = steps.every(Boolean);
 

@@ -1,13 +1,15 @@
 import { ArrowRight, Sparkles } from "lucide-react";
-import { setupSteps, useApp } from "../../context";
+import { RoomPicker } from "../../components/RoomPicker";
+import { roomIds, setupSteps, useApp } from "../../context";
 import { Alert, Button, Card } from "../../ui";
 import { AreaCard } from "./AreaCard";
 import { NowPlaying } from "./NowPlaying";
 import { QueueCard } from "./QueueCard";
 import { SyncCard } from "./SyncCard";
+import { TurnCard } from "./TurnCard";
 
 export function NowView() {
-  const { cfg, status, go } = useApp();
+  const { cfg, status, go, room } = useApp();
   const steps = setupSteps(cfg, status);
   const done = Object.values(steps).filter(Boolean).length;
   const p = status?.player;
@@ -34,11 +36,18 @@ export function NowView() {
       {done === 4 && p?.error && <Alert>{p.error}</Alert>}
       {p?.jellyfin_error && <Alert tone="amber">Jellyfin: {p.jellyfin_error}</Alert>}
 
+      {roomIds(cfg).map((id) => {
+        const error = p?.rooms.find((r) => r.id === id)?.error;
+        return error && <Alert key={id} tone="amber">{cfg.rooms[id].name || `Room ${id}`}: {error}</Alert>;
+      })}
+
       <NowPlaying />
-      <SyncCard />
+      <TurnCard />
+      <div className="flex empty:hidden"><RoomPicker /></div>
+      <SyncCard key={room} />
 
       <div className="grid gap-5 lg:grid-cols-5">
-        <AreaCard />
+        <AreaCard key={room} />
         <QueueCard />
       </div>
     </div>

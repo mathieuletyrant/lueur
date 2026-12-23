@@ -1,7 +1,7 @@
 import { Check, Loader2 } from "lucide-react";
 import { useState } from "react";
 import { api, useLoad } from "../../api";
-import { useApp } from "../../context";
+import { roomIds, useApp } from "../../context";
 import { Alert, Button, Field, Input, Select } from "../../ui";
 import { Step } from "./Step";
 
@@ -64,7 +64,7 @@ export function JellyfinStep({ n, done }: { n: number; done: boolean }) {
       </div>
       {(error || (done && info.error)) && <div className="mt-4"><Alert>{error ?? info.error}</Alert></div>}
 
-      {info.data && (
+      {info.data && !roomIds(cfg).length && (
         <div className="mt-6 border-t border-white/[0.06] pt-5">
           <Field label="Follow one device only" hint="Useful when several people watch Jellyfin at home.">
             <Select

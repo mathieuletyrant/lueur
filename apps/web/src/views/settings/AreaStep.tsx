@@ -7,7 +7,7 @@ import { Alert, Pill } from "../../ui";
 import { Choice, Step } from "./Step";
 
 export function AreaStep({ done, locked }: { done: boolean; locked: boolean }) {
-  const { cfg, status, patch } = useApp();
+  const { cfg, status, patch, room } = useApp();
   const [open, setOpen] = useState(!done);
   const areas = useLoad(() => (cfg.paired ? api.areas() : Promise.resolve([])), [cfg.paired, cfg.hue.bridge]);
   const current = cfg.hue.area ?? undefined;
@@ -43,7 +43,7 @@ export function AreaStep({ done, locked }: { done: boolean; locked: boolean }) {
                 <AreaView
                   compact
                   channels={a.channels.map((c) => ({ id: c.channel_id, x: c.position.x, z: c.position.z }))}
-                  onChannel={selected ? (id) => api.test(id).catch(() => {}) : undefined}
+                  onChannel={selected ? (id) => api.test(room, id).catch(() => {}) : undefined}
                 />
                 <div className="flex items-center justify-between">
                   <p className="flex items-center gap-2 text-sm font-medium">

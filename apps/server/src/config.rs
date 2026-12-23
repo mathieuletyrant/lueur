@@ -1,6 +1,7 @@
 use crate::color::Look;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -16,6 +17,12 @@ pub struct Config {
     /// Paths as seen by Jellyfin → paths as seen by lueur (on top of `libraries`).
     pub path_map: Vec<PathMap>,
     pub look: Look,
+    /// Rooms by id, when there are several TVs: they replace `hue.area`,
+    /// `jellyfin.device` and `look`. A map, so a config patch can change one.
+    pub rooms: BTreeMap<String, Room>,
+    /// Off: back to a single TV, the Rooms are kept for later.
+    pub rooms_on: bool,
+    pub turns: TurnsConfig,
     /// Automatically analyze a film that is played without a track yet.
     pub auto_analyze: bool,
     /// Parallel analyses in the background queue (0 = 1).
@@ -28,6 +35,46 @@ pub struct Config {
     pub analysis: AnalysisConfig,
     /// Off: the lights stay as they are, films don't take them over.
     pub lights_on: bool,
+}
+
+/// A TV: the device that plays on it, the Area around it and its own Look.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Room {
+    pub name: String,
+    /// Same as `jellyfin.device`.
+    pub device: Option<String>,
+    /// Same as `hue.area`.
+    pub area: Option<String>,
+    pub look: Look,
+}
+
+/// Who gets the lights when several Rooms play.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TurnsConfig {
+    pub mode: TurnMode,
+    /// Room ids, highest priority first; the ones missing come last.
+    pub order: Vec<String>,
+    /// How long a Room keeps the lights from the others after its film ends,
+    /// so the next episode still has them (seconds).
+    pub keep_seconds: u32,
+}
+
+impl Default for TurnsConfig {
+    fn default() -> Self {
+        Self { mode: TurnMode::First, order: Vec::new(), keep_seconds: 60 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TurnMode {
+    /// The first Room to play, until it stops.
+    #[default]
+    First,
+    /// The Room highest in `order`, even when another one played before.
+    Priority,
 }
 
 /// How hard background analyses may work.
@@ -92,6 +139,9 @@ impl Default for Config {
             libraries: Vec::new(),
             path_map: Vec::new(),
             look: Look::default(),
+            rooms: BTreeMap::new(),
+            rooms_on: true,
+            turns: TurnsConfig::default(),
             auto_analyze: true,
             jobs: 1,
             auto_scan_minutes: 15,
@@ -209,6 +259,29 @@ impl Config {
         Ok(())
     }
 
+    /// The Rooms lueur follows, with their ids, in `turns.order`. Without any, with
+    /// `rooms_on` off, or with a WLED Strip (there is only one), a single Room made of the settings outside `rooms`.
+    pub fn rooms(&self) -> Vec<(String, Room)> {
+        if self.rooms_on && !self.rooms.is_empty() && self.wled.host.is_empty() {
+            let rank = |id: &String| self.turns.order.iter().position(|o| o == id).unwrap_or(usize::MAX);
+            let mut rooms: Vec<_> = self.rooms.clone().into_iter().collect();
+            rooms.sort_by_key(|(id, _)| rank(id));
+            return rooms;
+        }
+        let only = Room {
+            name: String::new(),
+            device: self.jellyfin.device.clone(),
+            area: self.hue.area.clone(),
+            look: self.look.clone(),
+        };
+        vec![(String::new(), only)]
+    }
+
+    /// Each Room's Look, by id.
+    pub fn looks(&self) -> BTreeMap<String, Look> {
+        self.rooms().into_iter().map(|(id, r)| (id, r.look)).collect()
+    }
+
     pub fn local_path(&self, jellyfin_path: &str) -> PathBuf {
         let libs = self.libraries.iter().map(|l| (&l.jellyfin, &l.path));
         for (from, to) in libs.chain(self.path_map.iter().map(|m| (&m.from, &m.to))) {
@@ -250,6 +323,40 @@ mod tests {
             ..c
         };
         assert_eq!(c.local_path("/media/tv/Lost/s01e01.mkv"), PathBuf::from("/data/tv/Lost/s01e01.mkv"));
+    }
+
+    #[test]
+    fn a_config_without_rooms_is_a_single_room() {
+        let old = r#"{ "hue": { "area": "TV" }, "jellyfin": { "device": "Roku" }, "look": { "offset_ms": 100 } }"#;
+        let mut c: Config = serde_json::from_str(old).unwrap();
+        let rooms = c.rooms();
+        assert_eq!(rooms.len(), 1);
+        let (id, only) = &rooms[0];
+        assert_eq!(id, "");
+        assert_eq!((only.area.as_deref(), only.device.as_deref()), (Some("TV"), Some("Roku")));
+        assert_eq!(only.look.offset_ms, 100.0);
+
+        c.rooms.insert("1".into(), Room { area: Some("Bedroom".into()), ..Default::default() });
+        let ids = |c: &Config| c.rooms().into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids(&c), ["1"]);
+        assert_eq!(c.looks()["1"].offset_ms, 0.0);
+        // Switched off, the Rooms wait and the old settings apply.
+        c.rooms_on = false;
+        assert_eq!((ids(&c), c.rooms.len()), (vec![String::new()], 1));
+        c.rooms_on = true;
+        // The Strip is one output: Rooms don't apply to it.
+        c.wled.host = "192.168.1.80".into();
+        assert_eq!(ids(&c), [""]);
+    }
+
+    #[test]
+    fn rooms_come_in_their_order_then_the_others() {
+        let mut c = Config::default();
+        for id in ["1", "2", "3"] {
+            c.rooms.insert(id.into(), Room::default());
+        }
+        c.turns.order = ["3", "gone", "1"].map(String::from).to_vec();
+        assert_eq!(c.rooms().into_iter().map(|(id, _)| id).collect::<Vec<_>>(), ["3", "1", "2"]);
     }
 
     use proptest::prelude::*;

@@ -159,6 +159,22 @@ pub struct Area {
     pub configuration_type: String,
 }
 
+/// Area by name (case-insensitive) or id; the only area when `want` is empty.
+pub fn find_area<'a>(areas: &'a [Area], want: Option<&str>) -> Result<&'a Area> {
+    match (want, areas) {
+        (Some(w), _) => areas
+            .iter()
+            .find(|a| a.id == w || a.metadata.name.eq_ignore_ascii_case(w))
+            .ok_or_else(|| anyhow!("entertainment area \"{w}\" not found")),
+        (None, [only]) => Ok(only),
+        (None, []) => bail!("no entertainment area: create one in the Hue app"),
+        (None, _) => bail!(
+            "several entertainment areas, pick one: {}",
+            areas.iter().map(|a| a.metadata.name.as_str()).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
 pub struct Bridge {
     /// `https://<bridge>`, or another URL for tests.
     base: String,
@@ -204,23 +220,6 @@ impl Bridge {
     pub async fn areas(&self) -> Result<Vec<Area>> {
         let v = self.clip(reqwest::Method::GET, "entertainment_configuration", None).await?;
         Ok(serde_json::from_value(v["data"].clone())?)
-    }
-
-    /// Area by name (case-insensitive) or id; the only area when `want` is empty.
-    pub async fn find_area(&self, want: Option<&str>) -> Result<Area> {
-        let areas = self.areas().await?;
-        match want {
-            Some(w) => areas
-                .into_iter()
-                .find(|a| a.id == w || a.metadata.name.eq_ignore_ascii_case(w))
-                .ok_or_else(|| anyhow!("entertainment area \"{w}\" not found")),
-            None if areas.len() == 1 => Ok(areas.into_iter().next().unwrap()),
-            None if areas.is_empty() => bail!("no entertainment area: create one in the Hue app"),
-            None => bail!(
-                "several areas, set hue.area: {}",
-                areas.iter().map(|a| a.metadata.name.as_str()).collect::<Vec<_>>().join(", ")
-            ),
-        }
     }
 
     pub async fn set_streaming(&self, area_id: &str, on: bool) -> Result<()> {

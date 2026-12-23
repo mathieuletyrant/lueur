@@ -180,7 +180,7 @@ export function WledStep({ done }: { done: boolean }) {
             {leds.length > 256 && <Alert>A strip longer than 256 LEDs isn't supported yet.</Alert>}
           </div>
           <div>
-            <StripView leds={leds} colors={saved ? live : undefined} onLed={saved ? (id) => api.test(id).catch(() => {}) : undefined} />
+            <StripView leds={leds} colors={saved ? live : undefined} onLed={saved ? (id) => api.test("", id).catch(() => {}) : undefined} />
             <p className="mt-2 text-xs text-zinc-500">
               {saved
                 ? "Click a LED to make it blink on the strip, or play the rainbow: it starts at LED 0 and runs in the direction of the arrow."
@@ -199,7 +199,7 @@ export function WledStep({ done }: { done: boolean }) {
           >
             Save
           </Button>
-          <Button onClick={() => api.test().catch(() => {})} disabled={!saved} icon={<Play className="size-4" />}>
+          <Button onClick={() => api.test("").catch(() => {})} disabled={!saved} icon={<Play className="size-4" />}>
             Rainbow
           </Button>
         </div>

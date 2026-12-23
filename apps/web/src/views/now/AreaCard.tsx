@@ -3,12 +3,14 @@ import { useState } from "react";
 import { api } from "../../api";
 import { AreaView } from "../../components/AreaView";
 import { StripView } from "../../components/StripView";
-import { useApp } from "../../context";
+import { roomLights, useApp } from "../../context";
 import { Alert, Button, Card, CardHeader, Empty } from "../../ui";
 
 export function AreaCard() {
-  const { status, cfg } = useApp();
-  const p = status?.player;
+  const { status, cfg, room } = useApp();
+  const p = roomLights(room, status);
+  // A film anywhere keeps the lights from a test.
+  const busy = !!status?.player.streaming;
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -16,7 +18,7 @@ export function AreaCard() {
     setTesting(true);
     setError(undefined);
     try {
-      await api.test();
+      await api.test(room);
       await new Promise((r) => setTimeout(r, 6000));
     } catch (e) {
       setError((e as Error).message);
@@ -28,27 +30,27 @@ export function AreaCard() {
   return (
     <Card className="lg:col-span-3">
       <CardHeader
-        title={p?.area ?? "Entertainment area"}
-        subtitle={p?.channels.length ? `${p.channels.length} ${cfg.wled.host ? "LEDs" : "channels"}` : "Not connected"}
+        title={p.area ?? "Entertainment area"}
+        subtitle={p.channels.length ? `${p.channels.length} ${cfg.wled.host ? "LEDs" : "channels"}` : "Not connected"}
         action={
-          <Button onClick={test} loading={testing} disabled={!cfg.paired || p?.streaming} icon={<Rainbow className="size-4" />}>
+          <Button onClick={test} loading={testing} disabled={!cfg.paired || busy} icon={<Rainbow className="size-4" />}>
             Test
           </Button>
         }
       />
       <div className="px-5 pt-2 pb-5">
-        {p?.channels.length ? (
+        {p.channels.length ? (
           <>
             {cfg.wled.host ? (
               <StripView
                 leds={p.channels}
                 colors={new Map(p.channels.map((c) => [c.id, c.color]))}
-                onLed={p.streaming ? undefined : (id) => api.test(id).catch((e: Error) => setError(e.message))}
+                onLed={busy ? undefined : (id) => api.test(room, id).catch((e: Error) => setError(e.message))}
               />
             ) : (
-              <AreaView channels={p.channels} onChannel={p.streaming ? undefined : (id) => api.test(id).catch((e: Error) => setError(e.message))} />
+              <AreaView channels={p.channels} onChannel={busy ? undefined : (id) => api.test(room, id).catch((e: Error) => setError(e.message))} />
             )}
-            {!p.streaming && (
+            {!busy && (
               <p className="mt-2 text-center text-xs text-zinc-500">
                 Click a {cfg.wled.host ? "LED" : "light"} to make it blink.
               </p>

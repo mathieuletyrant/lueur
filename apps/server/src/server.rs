@@ -81,7 +81,7 @@ impl App {
             *cur = next.clone();
             next
         };
-        *self.live.look.lock().unwrap() = cfg.look.clone();
+        *self.live.looks.lock().unwrap() = cfg.looks();
         self.live.off.store(!cfg.lights_on, Ordering::Relaxed);
         self.queue.set_jobs(cfg.jobs);
         self.queue.set_limits(cfg.analysis.clone());
@@ -104,12 +104,12 @@ impl App {
         if j.url.is_empty() {
             return Err(bad("Jellyfin not configured"));
         }
-        Ok(Jellyfin::new(&j.url, &j.api_key, None))
+        Ok(Jellyfin::new(&j.url, &j.api_key, Vec::new()))
     }
 }
 
 pub async fn serve(path: PathBuf, cfg: Config, port: u16) -> anyhow::Result<()> {
-    let live = Arc::new(Live { look: cfg.look.clone().into(), off: (!cfg.lights_on).into(), ..Default::default() });
+    let live = Arc::new(Live { looks: cfg.looks().into(), off: (!cfg.lights_on).into(), ..Default::default() });
     let queue = Queue::new(cfg.store.clone(), crate::analyze_options(), cfg.jobs);
     queue.set_limits(cfg.analysis.clone());
     let app = Arc::new(App {
@@ -146,6 +146,7 @@ pub async fn serve(path: PathBuf, cfg: Config, port: u16) -> anyhow::Result<()> 
         .route("/api/barcode", get(barcode))
         .route("/api/calibration.mp4", get(calibration))
         .route("/api/hold", axum::routing::put(put_hold).delete(delete_hold))
+        .route("/api/lights", axum::routing::put(give_lights))
         .route("/api/fs", get(fs))
         .fallback(web)
         .with_state(app.clone());
@@ -217,14 +218,24 @@ fn merge(a: &mut Value, b: Value) {
     }
 }
 
+/// The Looks, the Rooms' names, the job count and the Auto scan apply live; anything else restarts the player.
+fn restarts_player(patch: &Value) -> bool {
+    let live = ["look", "jobs", "auto_scan_minutes", "exclude", "analysis", "lights_on"];
+    let live_room = |room: &Value| room.as_object().is_some_and(|r| r.keys().all(|k| k == "look" || k == "name"));
+    patch.as_object().is_some_and(|o| {
+        o.iter().any(|(k, v)| match k.as_str() {
+            "rooms" => !v.as_object().is_some_and(|rooms| rooms.values().all(live_room)),
+            k => !live.contains(&k),
+        })
+    })
+}
+
 async fn get_config(State(app): State<Arc<App>>) -> Res {
     Ok(Json(public(&app.config())))
 }
 
 async fn patch_config(State(app): State<Arc<App>>, Json(patch): Json<Value>) -> Res {
-    // The Look, the job count and the Auto scan apply live; anything else restarts the player.
-    let live = ["look", "jobs", "auto_scan_minutes", "exclude", "analysis", "lights_on"];
-    let reload = patch.as_object().is_some_and(|o| o.keys().any(|k| !live.contains(&k.as_str())));
+    let reload = restarts_player(&patch);
     let cfg = app.update(
         |c| {
             let mut v = serde_json::to_value(&*c)?;
@@ -278,6 +289,7 @@ async fn pair(State(app): State<Arc<App>>, Json(r): Json<PairReq>) -> Res {
         |cfg| {
             if cfg.hue.bridge != host {
                 cfg.hue.area = None;
+                cfg.rooms.values_mut().for_each(|r| r.area = None);
             }
             cfg.hue.bridge = host;
             cfg.hue.username = c.username;
@@ -310,6 +322,8 @@ async fn wled_info(Query(q): Query<WledQuery>) -> Res<crate::wled::Found> {
 struct TestReq {
     /// Blink this channel only.
     channel: Option<u8>,
+    /// The Room to light, by id: the last one used when missing.
+    room: Option<String>,
 }
 
 /// Asks the player for the test pattern; a film playing takes precedence.
@@ -319,7 +333,7 @@ async fn test(State(app): State<Arc<App>>, body: Option<Json<TestReq>>) -> Res {
     let start = Instant::now();
     let seconds = if r.channel.is_some() { 3 } else { 6 };
     *app.live.test.lock().unwrap() =
-        Some(TestPattern { only: r.channel, start, until: start + Duration::from_secs(seconds) });
+        Some(TestPattern { room: r.room, only: r.channel, start, until: start + Duration::from_secs(seconds) });
     Ok(Json(json!({})))
 }
 
@@ -564,7 +578,8 @@ async fn barcode(State(app): State<Arc<App>>, Query(q): Query<BarcodeQuery>) -> 
 
 /// The calibration clip, 2 s per color with sharp cuts, so the lights' lag
 /// shows. `left|right` splits the screen, to check each light sits on its side.
-const CALIBRATION: [&str; 10] = ["red", "black", "lime", "black", "blue", "black", "red|blue", "black", "blue|red", "black"];
+const CALIBRATION: [&str; 10] =
+    ["red", "black", "lime", "black", "blue", "black", "red|blue", "black", "blue|red", "black"];
 const CALIBRATION_LOOPS: usize = 3;
 
 fn calibration_filter() -> String {
@@ -579,7 +594,9 @@ fn calibration_filter() -> String {
         };
     }
     (0..n).for_each(|i| f += &format!("[s{i}]"));
-    f + &format!("concat=n={n}:v=1:a=0,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709[v]")
+    f + &format!(
+        "concat=n={n}:v=1:a=0,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709[v]"
+    )
 }
 
 /// Downloads the calibration clip, to add to a Jellyfin library and play on
@@ -622,6 +639,8 @@ async fn calibration(State(app): State<Arc<App>>) -> Result<Response, ApiError> 
 struct HoldReq {
     path: PathBuf,
     t: f64,
+    /// The Room to light, by id: the last one used when missing.
+    room: Option<String>,
 }
 
 /// Holds a moment of a video on the lights (or moves it) until DELETE, a
@@ -633,12 +652,27 @@ async fn put_hold(State(app): State<Arc<App>>, Json(r): Json<HoldReq>) -> Res {
     }
     app.lights_free()?;
     let until = Instant::now() + Duration::from_secs(600);
-    *app.live.hold.lock().unwrap() = Some(Hold { path: r.path, t: r.t, until });
+    *app.live.hold.lock().unwrap() = Some(Hold { room: r.room, path: r.path, t: r.t, until });
     Ok(Json(json!({})))
 }
 
 async fn delete_hold(State(app): State<Arc<App>>) -> Res {
     *app.live.hold.lock().unwrap() = None;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct GiveReq {
+    room: String,
+}
+
+/// Gives the lights to a Room that plays, until it stops.
+async fn give_lights(State(app): State<Arc<App>>, Json(r): Json<GiveReq>) -> Res {
+    let plays = app.live.status.lock().unwrap().rooms.iter().any(|s| s.id == r.room && s.playing.is_some());
+    if !plays {
+        return Err(bad("nothing plays in this room"));
+    }
+    *app.live.give.lock().unwrap() = Some(r.room);
     Ok(Json(json!({})))
 }
 
@@ -701,6 +735,16 @@ mod tests {
     }
 
     #[test]
+    fn a_look_applies_without_restarting_the_player() {
+        assert!(!restarts_player(&json!({ "look": { "brightness": 1 }, "jobs": 2 })));
+        assert!(!restarts_player(&json!({ "rooms": { "1": { "look": { "offset_ms": 100 }, "name": "Bedroom" } } })));
+        assert!(restarts_player(&json!({ "rooms": { "1": { "look": {}, "area": "x" } } })));
+        assert!(restarts_player(&json!({ "rooms": { "1": null } })), "a Room removed");
+        assert!(restarts_player(&json!({ "rooms": null })));
+        assert!(restarts_player(&json!({ "hue": { "area": "x" } })));
+    }
+
+    #[test]
     fn calibration_clip_is_a_minute_of_two_second_shots() {
         let f = calibration_filter();
         assert_eq!(f.matches(":d=2[s").count() + f.matches("hstack[s").count(), 30);
@@ -711,7 +755,8 @@ mod tests {
     use proptest::prelude::*;
 
     fn any_json() -> impl Strategy<Value = Value> {
-        let leaf = prop_oneof![Just(Value::Null), any::<bool>().prop_map(Value::from), any::<i8>().prop_map(Value::from)];
+        let leaf =
+            prop_oneof![Just(Value::Null), any::<bool>().prop_map(Value::from), any::<i8>().prop_map(Value::from)];
         leaf.prop_recursive(3, 16, 3, |inner| {
             prop::collection::btree_map("[a-c]", inner, 0..4).prop_map(|m| Value::Object(m.into_iter().collect()))
         })

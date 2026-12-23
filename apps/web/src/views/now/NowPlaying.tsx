@@ -1,6 +1,6 @@
 import { Pause, Tv } from "lucide-react";
 import { api } from "../../api";
-import { useApp } from "../../context";
+import { roomIds, useApp } from "../../context";
 import { Pill, Progress, rgb, time } from "../../ui";
 
 /** A new frame every this many seconds of film (cached by the browser). */
@@ -9,9 +9,10 @@ const FRAME_EVERY = 15;
 /** The film as a cinema screen: its current frame in scope format, the
  *  lights' colors spilling around its edges like the real ambilight. */
 export function NowPlaying() {
-  const { status } = useApp();
+  const { status, cfg } = useApp();
   const p = status?.player;
   const np = p?.playing;
+  const room = p?.room ? cfg.rooms[p.room]?.name : undefined;
   const lit = p?.streaming ? p.channels.filter((c) => c.color.some((v) => v > 4)) : [];
   const frame =
     np?.path && np.has_track
@@ -66,6 +67,11 @@ export function NowPlaying() {
               <h2 className="font-display text-4xl leading-none text-balance text-white drop-shadow-lg md:text-6xl">{np.title}</h2>
               <p className="mt-3 flex items-center gap-2 text-sm text-zinc-300">
                 <Tv className="size-4 opacity-70" /> {np.device}
+                {room && (
+                  <>
+                    <span className="text-zinc-500">·</span> {room}
+                  </>
+                )}
                 {np.exposure != null && np.exposure > 1.05 && (
                   <>
                     <span className="text-zinc-500">·</span>
@@ -95,7 +101,7 @@ export function NowPlaying() {
             <>
               <h2 className="font-display text-4xl text-zinc-200 md:text-5xl">Nothing playing</h2>
               <p className="mt-2 max-w-md text-sm text-zinc-400">
-                Start a film or an episode on Jellyfin{p?.area ? ` and “${p.area}” will follow it` : ""}.
+                Start a film or an episode on Jellyfin{roomIds(cfg).length > 1 ? " and the lights of its room will follow it" : p?.area ? ` and “${p.area}” will follow it` : ""}.
               </p>
             </>
           )}

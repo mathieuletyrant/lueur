@@ -1,11 +1,12 @@
 import { useState } from "react";
-import { setupSteps, useApp } from "../../context";
+import { roomIds, setupSteps, useApp } from "../../context";
 import { PageHeader, Segmented } from "../../ui";
 import { AnalysisSettings } from "./AnalysisSettings";
 import { AreaStep } from "./AreaStep";
 import { BridgeStep } from "./BridgeStep";
 import { JellyfinStep } from "./JellyfinStep";
 import { LibrariesStep } from "./LibrariesStep";
+import { firstRooms, RoomsStep } from "./RoomsStep";
 import { WledStep } from "./WledStep";
 
 type Lights = "hue" | "wled";
@@ -19,6 +20,13 @@ export function SettingsView() {
   const choose = (next: Lights) => {
     setLights(next);
     if (next === "hue" && cfg.wled.host) patch({ wled: { host: "" } });
+  };
+
+  // Each way keeps its own settings, to switch back and forth.
+  const several = roomIds(cfg).length > 0;
+  const setSeveral = (on: boolean) => {
+    const rooms = on && !Object.keys(cfg.rooms).length ? firstRooms(cfg, status?.player.area) : undefined;
+    patch({ rooms_on: on, rooms });
   };
 
   return (
@@ -40,6 +48,22 @@ export function SettingsView() {
             ]}
           />
         </div>
+        {lights === "hue" && s.bridge && (
+          <>
+            <span className="text-sm text-zinc-400 sm:ml-4">TVs</span>
+            <div className="w-72">
+              <Segmented
+                label="TVs"
+                value={several ? "several" : "one"}
+                onChange={(v) => setSeveral(v === "several")}
+                options={[
+                  { value: "one", label: "One TV" },
+                  { value: "several", label: "Several rooms" },
+                ]}
+              />
+            </div>
+          </>
+        )}
       </div>
       <ol className="space-y-4">
         {lights === "wled" ? (
@@ -47,7 +71,11 @@ export function SettingsView() {
         ) : (
           <>
             <BridgeStep done={s.bridge} />
-            <AreaStep done={s.area} locked={!s.bridge} />
+            {roomIds(cfg).length ? (
+              <RoomsStep done={s.area} locked={!s.bridge} />
+            ) : (
+              <AreaStep done={s.area} locked={!s.bridge} />
+            )}
           </>
         )}
         <JellyfinStep n={lights === "wled" ? 2 : 3} done={s.jellyfin} />

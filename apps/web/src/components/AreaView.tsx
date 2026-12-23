@@ -49,9 +49,9 @@ export function AreaView({
   /** Makes each light clickable (to blink it). */
   onChannel?: (id: number) => void;
 }) {
-  const { cfg } = useApp();
-  const fx = fitter(channels.map((c) => c.x), cfg.look.fit_area);
-  const fz = fitter(channels.map((c) => c.z), cfg.look.fit_area);
+  const { look } = useApp();
+  const fx = fitter(channels.map((c) => c.x), look.fit_area);
+  const fz = fitter(channels.map((c) => c.z), look.fit_area);
   const lights = channels.map((c) => ({
     ...c,
     ...onEdge(fx(c.x), 1 - fz(c.z)),

@@ -1,6 +1,7 @@
 import { RotateCcw } from "lucide-react";
 import { useState } from "react";
 import { type Look, useDebounced } from "../../api";
+import { RoomPicker } from "../../components/RoomPicker";
 import { useApp } from "../../context";
 import { Alert, Button, Card, PageHeader, Slider, SwitchRow } from "../../ui";
 import { FrameTest } from "./FrameTest";
@@ -45,11 +46,22 @@ const specs: Spec[] = [
 const withoutOffset = ({ offset_ms: _, ...rest }: Look) => rest;
 
 export function LookView() {
-  const { cfg, patch, status } = useApp();
-  const [look, setLook] = useState<Look>(cfg.look);
+  const { room } = useApp();
+  return (
+    <>
+      <div className="mb-4 flex empty:hidden"><RoomPicker /></div>
+      {/* Each room has its own sliders. */}
+      <RoomLook key={room} />
+    </>
+  );
+}
+
+function RoomLook() {
+  const { look: saved, patchLook, status } = useApp();
+  const [look, setLook] = useState<Look>(saved);
   const [error, setError] = useState<string>();
   const save = useDebounced((next: Look) =>
-    patch({ look: withoutOffset(next) }).then(() => setError(undefined), (e: Error) => setError(e.message)),
+    patchLook(withoutOffset(next)).then(() => setError(undefined), (e: Error) => setError(e.message)),
   );
   const set = (next: Look) => {
     setLook(next);

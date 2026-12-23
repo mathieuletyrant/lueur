@@ -3,16 +3,18 @@
 
 use crate::clock::{Correction, PlaybackClock};
 use crate::color::{Look, Rgb, linear_to_srgb, luminance};
-use crate::config::Config;
+use crate::config::{Config, Room};
 use crate::diagnostics::{Diagnostics, Frame, Step, Summary};
-use crate::hue::{Bridge, Channel};
+use crate::hue::{self, Area, Bridge, Channel};
 use crate::jellyfin::{Jellyfin, NowPlaying};
 use crate::lights::{AnySink, HueSink, Lights};
 use crate::queue::Queue;
 use crate::render::Renderer;
+use crate::rooms::Turn;
 use crate::track::{self, Track};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -25,7 +27,7 @@ use tracing::{debug, info, warn};
 fn frame(cfg: &Config) -> Duration {
     if cfg.wled.host.is_empty() { Duration::from_millis(20) } else { Duration::from_micros(16_667) }
 }
-const PAUSE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PAUSE_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_TRACK: Duration = Duration::from_secs(5);
 /// A frame this late is logged: the lights froze, then caught up at once.
 const STALL_LOGGED: f32 = 0.25;
@@ -36,11 +38,27 @@ pub struct Status {
     /// Why the player is not running (not paired, bridge unreachable…).
     pub error: Option<String>,
     pub jellyfin_error: Option<String>,
+    /// The Room whose lights these are, by id, and its Area.
+    pub room: Option<String>,
     pub area: Option<String>,
     pub playing: Option<Playing>,
     pub streaming: bool,
     /// Area channels with the color they show right now.
     pub channels: Vec<LiveChannel>,
+    /// Every Room, lit or not.
+    pub rooms: Vec<RoomStatus>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomStatus {
+    pub id: String,
+    pub area: Option<String>,
+    /// Always black here.
+    pub channels: Vec<LiveChannel>,
+    /// The film it plays, with or without the lights.
+    pub playing: Option<String>,
+    /// Why this Room has no lights (Area deleted…); the others still work.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,10 +92,13 @@ pub struct LiveChannel {
 /// still frame or the test pattern, which the player shows when no film does.
 #[derive(Default)]
 pub struct Live {
-    pub look: Mutex<Look>,
+    /// Each Room's Look, by id.
+    pub looks: Mutex<BTreeMap<String, Look>>,
     pub status: Mutex<Status>,
     pub hold: Mutex<Option<Hold>>,
     pub test: Mutex<Option<TestPattern>>,
+    /// The Room the user gives the lights to, by id, until the player sees it.
+    pub give: Mutex<Option<String>>,
     /// The user switched the lights off: films leave them alone.
     pub off: std::sync::atomic::AtomicBool,
 }
@@ -85,6 +106,7 @@ pub struct Live {
 /// A moment of a video held on the lights, to tune the Look in front of them.
 #[derive(Debug, Clone, Serialize)]
 pub struct Hold {
+    pub room: Option<String>,
     pub path: PathBuf,
     pub t: f64,
     #[serde(skip)]
@@ -94,6 +116,7 @@ pub struct Hold {
 /// The rainbow, or one channel blinking (to find a light), for a few seconds.
 #[derive(Debug, Clone)]
 pub struct TestPattern {
+    pub room: Option<String>,
     pub only: Option<u8>,
     pub start: Instant,
     pub until: Instant,
@@ -116,6 +139,15 @@ impl TestPattern {
 }
 
 impl Live {
+    fn status(&self) -> std::sync::MutexGuard<'_, Status> {
+        self.status.lock().unwrap()
+    }
+
+    /// The Look of a Room.
+    fn look(&self, room: &str) -> Look {
+        self.looks.lock().unwrap().get(room).cloned().unwrap_or_default()
+    }
+
     /// Publishes what the lights show (black when `colors` misses a channel).
     pub fn set_streaming(&self, on: bool, colors: &[(u8, Rgb)]) {
         let mut st = self.status.lock().unwrap();
@@ -129,49 +161,120 @@ impl Live {
 
 pub struct Player {
     cfg: Config,
-    lights: Lights<AnySink>,
-    channels: Vec<Channel>,
+    rooms: Vec<RoomLights>,
+    /// The Room whose lights are in use: always one with an output.
+    active: usize,
     live: Arc<Live>,
     queue: Arc<Queue>,
 }
 
-/// Where the colors go, with its name and Channels: the WLED Strip when one
-/// is configured, the Hue Area otherwise.
-async fn output(cfg: &Config) -> Result<(String, Vec<Channel>, AnySink)> {
+/// A Room and where its colors go, unless its Area can't be found.
+struct RoomLights {
+    id: String,
+    output: Option<Output>,
+}
+
+struct Output {
+    area: String,
+    channels: Vec<Channel>,
+    lights: Lights<AnySink>,
+    renderer: Renderer,
+    still_renderer: Renderer,
+}
+
+/// The bridge's Areas (none needed for a WLED Strip).
+async fn areas(cfg: &Config) -> Result<Vec<Area>> {
+    if cfg.wled.host.is_empty() { Bridge::new(&cfg.hue).areas().await } else { Ok(Vec::new()) }
+}
+
+/// Where a Room's colors go, with its name and Channels: the WLED Strip when
+/// one is configured, the Room's Hue Area otherwise.
+fn output(cfg: &Config, room: &Room, areas: &[Area]) -> Result<(String, Vec<Channel>, AnySink)> {
     if !cfg.wled.host.is_empty() {
         let sink = AnySink::Wled(crate::wled::WledSink::new(&cfg.wled));
         return Ok((format!("WLED strip ({})", cfg.wled.host), crate::wled::channels(&cfg.wled)?, sink));
     }
-    let bridge = Bridge::new(&cfg.hue);
-    let area = bridge.find_area(cfg.hue.area.as_deref()).await?;
-    let sink = AnySink::Hue(HueSink::new(bridge, &area.id));
-    Ok((area.metadata.name, area.channels, sink))
+    let area = hue::find_area(areas, room.area.as_deref())?;
+    let sink = AnySink::Hue(HueSink::new(Bridge::new(&cfg.hue), &area.id));
+    Ok((area.metadata.name.clone(), area.channels.clone(), sink))
+}
+
+/// The Channels for the UI, all black.
+fn unlit(channels: &[Channel]) -> Vec<LiveChannel> {
+    let live = |c: &Channel| LiveChannel {
+        id: c.channel_id,
+        x: c.position.x,
+        y: c.position.y,
+        z: c.position.z,
+        color: [0; 3],
+    };
+    channels.iter().map(live).collect()
 }
 
 impl Player {
     pub async fn new(cfg: Config, live: Arc<Live>, queue: Arc<Queue>) -> Result<Self> {
-        let (name, channels, sink) = output(&cfg).await?;
-        info!("\"{name}\": {} channel(s)", channels.len());
-        *live.status.lock().unwrap() = Status {
-            area: Some(name),
-            channels: channels
-                .iter()
-                .map(|c| LiveChannel {
-                    id: c.channel_id,
-                    x: c.position.x,
-                    y: c.position.y,
-                    z: c.position.z,
-                    color: [0; 3],
-                })
-                .collect(),
-            ..Default::default()
+        let areas = areas(&cfg).await?;
+        let new_renderer = |channels: &[Channel]| {
+            if cfg.wled.host.is_empty() { Renderer::for_area(channels) } else { Renderer::for_strip(channels) }
         };
-        let lights = Lights::new(sink, live.clone());
-        Ok(Self { cfg, lights, channels, live, queue })
+        let (mut rooms, mut statuses, mut first_error) = (Vec::new(), Vec::new(), None);
+        for (id, room) in cfg.rooms() {
+            let mut status =
+                RoomStatus { id: id.clone(), area: None, channels: Vec::new(), playing: None, error: None };
+            let output = match output(&cfg, &room, &areas) {
+                Ok((area, channels, sink)) => {
+                    info!("{}\"{area}\": {} channel(s)", label(&room.name), channels.len());
+                    (status.area, status.channels) = (Some(area.clone()), unlit(&channels));
+                    let lights = Lights::new(sink, live.clone());
+                    let (renderer, still_renderer) = (new_renderer(&channels), new_renderer(&channels));
+                    Some(Output { area, channels, lights, renderer, still_renderer })
+                }
+                Err(e) => {
+                    warn!("{}{e:#}", label(&room.name));
+                    status.error = Some(format!("{e:#}"));
+                    first_error.get_or_insert(e);
+                    None
+                }
+            };
+            rooms.push(RoomLights { id, output });
+            statuses.push(status);
+        }
+        // One Room without its Area leaves the others working; none at all is an error.
+        let Some(active) = rooms.iter().position(|r| r.output.is_some()) else {
+            return Err(first_error.context("no room")?);
+        };
+        *live.status() = Status { rooms: statuses, ..Default::default() };
+        let player = Self { cfg, rooms, active, live, queue };
+        player.show_active();
+        Ok(player)
     }
 
-    fn status(&self) -> std::sync::MutexGuard<'_, Status> {
-        self.live.status.lock().unwrap()
+    /// Tells the UI which lights are in use.
+    fn show_active(&self) {
+        let RoomLights { id, output: Some(o) } = &self.rooms[self.active] else { return };
+        let mut st = self.live.status();
+        (st.room, st.area, st.channels) = (Some(id.clone()), Some(o.area.clone()), unlit(&o.channels));
+    }
+
+    /// Uses the lights of `room` from now on, giving the others back first:
+    /// the bridge streams to one Area at a time.
+    async fn activate(&mut self, room: usize) {
+        if room == self.active || self.rooms[room].output.is_none() {
+            return;
+        }
+        if let Some(o) = &mut self.rooms[self.active].output {
+            o.lights.close().await;
+        }
+        self.active = room;
+        self.show_active();
+    }
+
+    /// The Room asked for by the UI, if it has lights; the one in use when it didn't say.
+    fn asked(&self, room: Option<&str>) -> Option<usize> {
+        match room {
+            Some(id) => self.rooms.iter().position(|r| r.id == id && r.output.is_some()),
+            None => Some(self.active),
+        }
     }
 
     /// Runs until `stop` completes, then gives the lights back.
@@ -179,9 +282,9 @@ impl Player {
         let jf = Arc::new(Jellyfin::new(
             &self.cfg.jellyfin.url,
             &self.cfg.jellyfin.api_key,
-            self.cfg.jellyfin.device.clone(),
+            self.cfg.rooms().into_iter().map(|(_, r)| r.device).collect(),
         ));
-        let (tx, mut rx) = watch::channel::<Option<NowPlaying>>(None);
+        let (tx, mut rx) = watch::channel::<Vec<Option<NowPlaying>>>(Vec::new());
         let poller = {
             let jf = jf.clone();
             let live = self.live.clone();
@@ -215,7 +318,7 @@ impl Player {
                                     warn!("{e:#}");
                                 }
                                 if errors >= 4 {
-                                    tx.send_replace(None);
+                                    tx.send_replace(Vec::new());
                                 }
                             }
                         }
@@ -232,12 +335,9 @@ impl Player {
         let mut loading: Option<Loading> = None;
         let mut paused_since: Option<Instant> = None;
         let mut retry_track_at = Instant::now();
-        let strip = !self.cfg.wled.host.is_empty();
-        let new_renderer = |channels: &[Channel]| {
-            if strip { Renderer::for_strip(channels) } else { Renderer::for_area(channels) }
-        };
-        let mut renderer = new_renderer(&self.channels);
-        let mut still_renderer = new_renderer(&self.channels);
+        let mut turn = Turn::new(&self.cfg.turns);
+        // The Room of the film in `current`.
+        let mut film_room: Option<usize> = None;
         let mut still: Option<(PathBuf, Track)> = None;
         let mut tick = tokio::time::interval(frame(&self.cfg));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -255,7 +355,31 @@ impl Player {
             last = now;
 
             if rx.has_changed().unwrap_or(false) {
-                let np = rx.borrow_and_update().clone();
+                let mut playing = rx.borrow_and_update().clone();
+                for (np, room) in playing.iter_mut().zip(&self.rooms) {
+                    np.take_if(|_| room.output.is_none());
+                }
+                for (i, status) in self.live.status().rooms.iter_mut().enumerate() {
+                    status.playing = playing.get(i).and_then(Option::as_ref).map(|np| np.name.clone());
+                }
+                let given = self.live.give.lock().unwrap().take();
+                let given = given.and_then(|id| self.rooms.iter().position(|r| r.id == id));
+                if let Some(i) = given.filter(|&i| playing.get(i).is_some_and(Option::is_some)) {
+                    turn.give(i);
+                }
+                let room = turn.next(&playing, now);
+                if room != film_room {
+                    // Another TV, so another clock, even for the same film.
+                    current = None;
+                    loading = None;
+                    clock.reset();
+                    paused_since = None;
+                    film_room = room;
+                    if let Some(room) = room {
+                        self.activate(room).await;
+                    }
+                }
+                let np = room.and_then(|r| playing.get_mut(r)?.take());
                 match &np {
                     Some(np) => {
                         let new = current.as_ref().map(|c| &c.0) != Some(&np.item_id);
@@ -281,7 +405,7 @@ impl Player {
                         paused_since = None;
                     }
                 }
-                let mut st = self.status();
+                let mut st = self.live.status();
                 st.playing = np.map(|np| Playing {
                     path: np.path.as_deref().map(|p| self.cfg.local_path(p)),
                     title: np.name,
@@ -304,7 +428,7 @@ impl Player {
                         if let Some(c) = current.as_mut().filter(|c| Some(&c.0) == id.as_ref())
                             && let Ok(Some(t)) = result
                         {
-                            if let Some(p) = self.status().playing.as_mut() {
+                            if let Some(p) = self.live.status().playing.as_mut() {
                                 p.has_track = true;
                                 p.duration = Some(t.duration());
                             }
@@ -320,7 +444,8 @@ impl Player {
                 && now >= retry_track_at
             {
                 retry_track_at = now + RETRY_TRACK;
-                if let Some(np) = rx.borrow().clone().filter(|np| np.item_id == c.0) {
+                let np = film_room.and_then(|r| rx.borrow().get(r).cloned().flatten());
+                if let Some(np) = np.filter(|np| np.item_id == c.0) {
                     let cfg = self.cfg.clone();
                     loading = Some(Loading::spawn(&np, move |np| find_track(&cfg, np)));
                 }
@@ -332,19 +457,25 @@ impl Player {
                 .and_then(|(_, t)| t.clone())
                 .filter(|_| paused_since.is_none_or(|p| now - p < PAUSE_TIMEOUT))
                 .filter(|_| !self.live.off.load(std::sync::atomic::Ordering::Relaxed));
-            let look = self.live.look.lock().unwrap().clone();
             let colors = if let Some(track) = film
                 && let Some(pos) = clock.position(now)
             {
                 // A film takes the lights back from a still frame or a test.
                 self.live.hold.lock().unwrap().take();
                 self.live.test.lock().unwrap().take();
-                if let Some(p) = self.status().playing.as_mut() {
+                self.activate(film_room.unwrap_or(self.active)).await;
+                let room = &mut self.rooms[self.active];
+                let look = self.live.look(&room.id);
+                if let Some(p) = self.live.status().playing.as_mut() {
                     p.position = pos;
                     p.exposure = look.auto_exposure.then_some(track.exposure);
                 }
                 let film_position = pos + look.offset_ms / 1000.0;
-                let colors = renderer.colors(&track, film_position, &look, dt).to_vec();
+                let colors = room
+                    .output
+                    .as_mut()
+                    .map(|o| o.renderer.colors(&track, film_position, &look, dt).to_vec())
+                    .unwrap_or_default();
                 if logged_look.as_ref() != Some(&look) {
                     info!("look: {look:?}, measured exposure ×{:.2}", track.exposure);
                     logged_look = Some(look.clone());
@@ -364,21 +495,36 @@ impl Player {
                     log_summary(&summary);
                 }
                 Some(colors)
-            } else if let Some(h) = self.live_hold(now) {
+            } else if let Some((h, room)) =
+                self.live_hold(now).and_then(|h| Some((h.clone(), self.asked(h.room.as_deref())?)))
+            {
+                self.activate(room).await;
+                let room = &mut self.rooms[self.active];
+                let look = self.live.look(&room.id);
                 if still.as_ref().is_none_or(|s| s.0 != h.path) {
                     // ponytail: loads on the frame loop (~50 ms once per film), spawn_blocking if it stutters.
                     still = Track::load(&track::track_path(&self.cfg.store, &h.path)).ok().map(|t| (h.path.clone(), t));
                 }
                 // Same rendering as a film: moving the slider fades like a cut does.
-                still.as_ref().map(|(_, t)| still_renderer.colors(t, h.t, &look, dt).to_vec())
+                let renderer = room.output.as_mut().map(|o| &mut o.still_renderer);
+                still.as_ref().zip(renderer).map(|((_, t), r)| r.colors(t, h.t, &look, dt).to_vec())
+            } else if let Some((t, room)) =
+                self.live_test(now).and_then(|t| Some((t.clone(), self.asked(t.room.as_deref())?)))
+            {
+                self.activate(room).await;
+                self.rooms[self.active].output.as_ref().map(|o| t.colors(&o.channels, now))
             } else {
-                self.live_test(now).map(|t| t.colors(&self.channels, now))
+                None
             };
-            self.lights.show(now, colors.as_deref()).await;
+            if let Some(o) = &mut self.rooms[self.active].output {
+                o.lights.show(now, colors.as_deref()).await;
+            }
         }
 
         poller.abort();
-        self.lights.close().await;
+        if let Some(o) = &mut self.rooms[self.active].output {
+            o.lights.close().await;
+        }
         Ok(())
     }
 
@@ -407,6 +553,11 @@ impl Player {
 fn paused_from(since: Option<Instant>, paused: bool, new: bool, now: Instant) -> Option<Instant> {
     let from = if new { now.checked_sub(PAUSE_TIMEOUT).unwrap_or(now) } else { now };
     if paused { since.or(Some(from)) } else { None }
+}
+
+/// A Room's name in the logs, when it has one.
+fn label(room: &str) -> String {
+    if room.is_empty() { String::new() } else { format!("{room}: ") }
 }
 
 /// The Track of what is playing, if it exists already.
@@ -461,10 +612,11 @@ impl Loading {
 
 /// `lueur test`: the test pattern, without the player.
 pub async fn test_pattern(cfg: &Config, seconds: f32, only: Option<u8>) -> Result<()> {
-    let (_, channels, sink) = output(cfg).await?;
+    let room = cfg.rooms().into_iter().next().map(|(_, r)| r).unwrap_or_default();
+    let (_, channels, sink) = output(cfg, &room, &areas(cfg).await?)?;
     let mut lights = Lights::new(sink, Arc::new(Live::default()));
     let start = Instant::now();
-    let pattern = TestPattern { only, start, until: start + Duration::from_secs_f32(seconds) };
+    let pattern = TestPattern { room: None, only, start, until: start + Duration::from_secs_f32(seconds) };
     let mut tick = tokio::time::interval(frame(cfg));
     while Instant::now() < pattern.until {
         tick.tick().await;

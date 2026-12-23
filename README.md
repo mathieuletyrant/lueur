@@ -25,6 +25,7 @@ No Sync Box, no PC, no Hue Sync app: each film is analyzed once, then your light
 - 🎞️ **Black bars ignored**: letterbox and pillarbox are cropped before the colors are computed
 - ⏱️ **Locked clock**: playback reports are pushed by Jellyfin's WebSocket and timed by lueur itself, the lights don't stutter between reports
 - 🎚️ **Sync offset** on the Now page, to cancel a TV's or an app's delay
+- 🛋️ **Several TVs**: one room per TV, each with its device, area, look and sync offset; the first to play gets the lights, or the one you put first
 - 💤 **Lights come back**: when playback stops, the lights return to their previous state
 
 **Analyze**
@@ -94,6 +95,20 @@ The image is amd64, tagged `latest`, `x.y` and `x.y.z`. `--device /dev/dri` is o
 2. In lueur → Setup, pick your bridge and press its link button.
 3. Lights late or early on cuts? Use **Sync offset** on the Now page (±0.1 s buttons).
 
+### 🛋️ Several TVs
+
+With an entertainment area per TV, switch **Settings → TVs** to **Several rooms**: each room ties a Jellyfin device to its area, with its own look and sync offset. The bridge streams to one area at a time, so the first room to play keeps the lights until it stops. Or pick **By priority** and order the rooms: the highest one that plays gets the lights, even in the middle of another room's film. Either way, a room paused for 30 seconds lets another one take them, and one that stops keeps them for a minute, so its next episode still has them (**Between episodes**, `keep_seconds`). The Now page has a button to give the lights to another room that plays, until it stops. **One TV** goes back to a single area; your rooms are kept for when you switch again.
+
+The same settings live in `lueur.json`, by room id. They replace `hue.area`, `jellyfin.device` and `look`, unless `rooms_on` is `false`:
+
+```json
+"rooms": {
+  "1": { "name": "Living room", "device": "Apple TV", "area": "Living room", "look": { "offset_ms": 100 } },
+  "2": { "name": "Bedroom", "device": "Roku", "area": "Bedroom" }
+},
+"turns": { "mode": "priority", "order": ["2", "1"], "keep_seconds": 60 }
+```
+
 ## 🎞️ WLED strip
 
 A [WLED](https://kno.wled.ge) strip behind the TV gets one color per LED, sent straight to the controller (DDP), in place of the Hue area. In **Settings → Lights → WLED strip**, pick the controller (found on the network, or typed), then say where LED 0 is, which way the strip runs, and how many LEDs are behind each side of the TV. The drawing shows the result; click a LED to make it blink on the strip, or play the rainbow. Switch back to **Philips Hue** to go back to the Hue area.
@@ -139,6 +154,7 @@ apps/server      Rust · tokio · axum · OpenSSL (DTLS) · ffmpeg
   src/track      .lueur track format (zstd)
   src/hue        bridge REST API, discovery, Entertainment stream (DTLS 1.2 PSK)
   src/jellyfin   now playing, playback clock, libraries, devices
+  src/rooms      which room a session belongs to, whose turn it is
   src/player     Jellyfin → track → lights at 50 Hz, live status
   src/queue      background analysis queue
   src/server     `lueur serve`: HTTP API + embedded UI

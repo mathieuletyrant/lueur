@@ -4,12 +4,12 @@ import { api, useLoad } from "../../api";
 import { AreaView } from "../../components/AreaView";
 import { StripView } from "../../components/StripView";
 import { Barcode } from "../../components/Barcode";
-import { useApp } from "../../context";
+import { roomLights, useApp } from "../../context";
 import { Alert, Button, Card, CardHeader, Select, Slider, time } from "../../ui";
 
 /** Hold a moment of a film on the lights, to tune the Look in front of them. */
 export function FrameTest() {
-  const { status, cfg } = useApp();
+  const { status, cfg, room } = useApp();
   const videos = useLoad(api.videos);
   const analyzed = useMemo(() => (videos.data ?? []).filter((v) => v.duration), [videos.data]);
   // One option per analyzed video: built once, not at every status poll or slider move.
@@ -35,6 +35,7 @@ export function FrameTest() {
   const holding = !!status?.hold;
   const video = analyzed.find((v) => v.path === path);
   const p = status?.player;
+  const { channels } = roomLights(room, status);
 
   // Default: the first analyzed video, a quarter in.
   useEffect(() => {
@@ -50,7 +51,7 @@ export function FrameTest() {
   useEffect(() => {
     const id = setTimeout(() => {
       setShown(t);
-      if (holding && path) api.hold(path, t).catch((e: Error) => setError(e.message));
+      if (holding && path) api.hold(room, path, t).catch((e: Error) => setError(e.message));
     }, 250);
     return () => clearTimeout(id);
   }, [t, path]);
@@ -62,7 +63,7 @@ export function FrameTest() {
 
   const toggle = () => {
     setError(undefined);
-    (holding ? api.unhold() : api.hold(path, t)).catch((e: Error) => setError(e.message));
+    (holding ? api.unhold() : api.hold(room, path, t)).catch((e: Error) => setError(e.message));
   };
 
   if (videos.data && !analyzed.length) return null;
@@ -120,13 +121,13 @@ export function FrameTest() {
           {cfg.wled.host ? (
             <StripView
               screen={video ? api.frameUrl(video.path, shown) : undefined}
-              leds={p?.channels ?? []}
-              colors={holding ? new Map((p?.channels ?? []).map((c) => [c.id, c.color])) : undefined}
+              leds={channels}
+              colors={holding ? new Map(channels.map((c) => [c.id, c.color])) : undefined}
             />
           ) : (
             <AreaView
               screen={video ? api.frameUrl(video.path, shown) : undefined}
-              channels={holding ? (p?.channels ?? []) : (p?.channels ?? []).map((c) => ({ ...c, color: undefined }))}
+              channels={holding ? channels : channels.map((c) => ({ ...c, color: undefined }))}
             />
           )}
         </div>

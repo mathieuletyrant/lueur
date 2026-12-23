@@ -11,6 +11,7 @@ mod lights;
 mod player;
 mod queue;
 mod render;
+mod rooms;
 mod server;
 mod track;
 mod wled;
@@ -208,7 +209,7 @@ async fn main() -> Result<()> {
         Cmd::Test { seconds } => player::test_pattern(&cfg, seconds, None).await?,
         Cmd::Run => {
             let live = Arc::new(player::Live {
-                look: cfg.look.clone().into(),
+                looks: cfg.looks().into(),
                 off: (!cfg.lights_on).into(),
                 ..Default::default()
             });

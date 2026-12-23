@@ -36,6 +36,9 @@ export type WledConfig = {
 
 export type WledFound = { host: string; name: string; version: string; leds: number };
 
+/** A TV: its device, the Area around it and its own Look. */
+export type Room = { name: string; device?: string | null; area?: string | null; look: Look };
+
 export type Config = {
   store: string;
   hue: { bridge: string; area?: string | null };
@@ -43,6 +46,12 @@ export type Config = {
   jellyfin: { url: string; device?: string | null };
   libraries: Library[];
   look: Look;
+  /** By id; kept but unused while `rooms_on` is off. */
+  rooms: Record<string, Room>;
+  rooms_on: boolean;
+  /** Who gets the lights when several rooms play; `order` lists room ids, highest first.
+   *  One keeps them `keep_seconds` after its film ends, for the next episode. */
+  turns: { mode: "first" | "priority"; order: string[]; keep_seconds: number };
   auto_analyze: boolean;
   lights_on: boolean;
   auto_scan_minutes: number;
@@ -56,13 +65,18 @@ export type Config = {
 
 export type LiveChannel = { id: number; x: number; y: number; z: number; color: [number, number, number] };
 
+export type RoomStatus = { id: string; area: string | null; channels: LiveChannel[]; playing: string | null; error: string | null };
+
 export type Status = {
   player: {
     error: string | null;
     jellyfin_error: string | null;
+    /** The room whose lights are in use; `area` and `channels` are its own. */
+    room: string | null;
     area: string | null;
     streaming: boolean;
     channels: LiveChannel[];
+    rooms: RoomStatus[];
     playing: {
       title: string;
       path: string | null;
@@ -131,7 +145,7 @@ export const api = {
   areas: () => call<Area[]>("GET", "areas"),
   wledDiscover: () => call<WledFound[]>("GET", "wled/discover"),
   wledInfo: (host: string) => call<WledFound>("GET", `wled/info?host=${encodeURIComponent(host)}`),
-  test: (channel?: number) => call<object>("POST", "test", { channel }),
+  test: (room: string, channel?: number) => call<object>("POST", "test", { room, channel }),
   jellyfinInfo: () => call<{ name: string; version: string }>("GET", "jellyfin/info"),
   jellyfinDevices: () => call<string[]>("GET", "jellyfin/devices"),
   jellyfinLibraries: () => call<JellyfinLibrary[]>("GET", "jellyfin/libraries"),
@@ -144,7 +158,8 @@ export const api = {
   // The duration is in the URL so a new analysis isn't served from the browser cache.
   barcode: (path: string, duration: number) =>
     call<string[]>("GET", `barcode?path=${encodeURIComponent(path)}&d=${duration.toFixed(0)}`),
-  hold: (path: string, t: number) => call<object>("PUT", "hold", { path, t }),
+  giveLights: (room: string) => call<object>("PUT", "lights", { room }),
+  hold: (room: string, path: string, t: number) => call<object>("PUT", "hold", { room, path, t }),
   unhold: () => call<object>("DELETE", "hold"),
   analyze: (path: string) => call<{ queued: boolean }>("POST", "analyze", { path }),
   fs: (path: string) => call<Dir>("GET", `fs?path=${encodeURIComponent(path)}`),

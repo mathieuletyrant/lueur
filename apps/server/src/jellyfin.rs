@@ -1,5 +1,6 @@
 //! Jellyfin: what is playing (REST polling or the WebSocket), libraries, devices.
 
+use crate::rooms::room_of;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -68,17 +69,18 @@ pub struct JellyfinLibrary {
 pub struct Jellyfin {
     url: String,
     key: String,
-    device: Option<String>,
+    /// Each Room's device filter, in lower case (`None` = any device).
+    devices: Vec<Option<String>>,
     http: reqwest::Client,
     paths: Mutex<HashMap<String, Option<String>>>,
 }
 
 impl Jellyfin {
-    pub fn new(url: &str, key: &str, device: Option<String>) -> Self {
+    pub fn new(url: &str, key: &str, devices: Vec<Option<String>>) -> Self {
         Self {
             url: url.trim_end_matches('/').into(),
             key: key.into(),
-            device: device.map(|d| d.to_lowercase()),
+            devices: devices.into_iter().map(|d| d.map(|d| d.to_lowercase())).collect(),
             http: reqwest::Client::builder().timeout(Duration::from_secs(4)).build().unwrap(),
             paths: Mutex::new(HashMap::new()),
         }
@@ -90,7 +92,8 @@ impl Jellyfin {
             .header("Authorization", format!("MediaBrowser Token=\"{}\"", self.key))
     }
 
-    pub async fn now_playing(&self) -> Result<Option<NowPlaying>> {
+    /// What each Room plays.
+    pub async fn now_playing(&self) -> Result<Vec<Option<NowPlaying>>> {
         let sessions: Vec<Session> = self
             .get("/Sessions?activeWithinSeconds=120")
             .send()
@@ -105,7 +108,7 @@ impl Jellyfin {
     /// Follows Jellyfin's WebSocket, which pushes the sessions on every
     /// playback report (pause, seek, progress) instead of us polling for
     /// them. Calls `on` for each update; returns when the socket closes.
-    pub async fn follow(&self, mut on: impl FnMut(Option<NowPlaying>)) -> Result<()> {
+    pub async fn follow(&self, mut on: impl FnMut(Vec<Option<NowPlaying>>)) -> Result<()> {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
         let url = format!("{}/socket?api_key={}&deviceId=lueur", self.url.replacen("http", "ws", 1), self.key);
@@ -139,10 +142,11 @@ impl Jellyfin {
         }
     }
 
-    /// What the followed device plays, among `sessions`.
-    async fn pick(&self, sessions: Vec<Session>) -> Option<NowPlaying> {
+    /// What each Room plays, among `sessions`: the first one that belongs to it.
+    async fn pick(&self, sessions: Vec<Session>) -> Vec<Option<NowPlaying>> {
         let now_wall = unix_now();
         let at = Instant::now();
+        let mut rooms = vec![None; self.devices.len()];
         for s in sessions {
             let (Some(item), Some(ps)) = (s.now_playing_item, s.play_state) else {
                 continue;
@@ -150,18 +154,15 @@ impl Jellyfin {
             if !matches!(item.kind.as_str(), "Movie" | "Episode" | "Video" | "MusicVideo") {
                 continue;
             }
-            if let Some(d) = &self.device
-                && !s.device_name.to_lowercase().contains(d)
-                && !s.client.to_lowercase().contains(d)
-            {
+            let Some(room) = room_of(&s.device_name, &s.client, &self.devices).filter(|&r| rooms[r].is_none()) else {
                 continue;
-            }
+            };
             let checkin_age = s.last_playback_check_in.as_deref().and_then(parse_iso8601).map(|t| now_wall - t);
             let path = match item.path {
                 Some(p) => Some(p),
                 None => self.item_path(&item.id).await,
             };
-            return Some(NowPlaying {
+            rooms[room] = Some(NowPlaying {
                 item_id: item.id,
                 name: item.name,
                 path,
@@ -172,7 +173,7 @@ impl Jellyfin {
                 at,
             });
         }
-        None
+        rooms
     }
 
     /// Server name and version: checks the URL and the key.
