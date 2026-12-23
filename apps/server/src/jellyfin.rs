@@ -58,6 +58,36 @@ pub struct NowPlaying {
     pub at: Instant,
 }
 
+/// A Jellyfin account.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct User {
+    pub id: String,
+    pub name: String,
+    pub admin: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UserDto {
+    id: String,
+    name: String,
+    policy: Policy,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Policy {
+    is_administrator: bool,
+    is_disabled: bool,
+}
+
+impl UserDto {
+    /// `None` for a disabled account.
+    fn enabled(self) -> Option<User> {
+        (!self.policy.is_disabled).then_some(User { id: self.id, name: self.name, admin: self.policy.is_administrator })
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct JellyfinLibrary {
     pub name: String,
@@ -173,6 +203,47 @@ impl Jellyfin {
             });
         }
         None
+    }
+
+    /// The user with this name and password; `None` when Jellyfin refuses them.
+    pub async fn login(&self, name: &str, password: &str) -> Result<Option<User>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Login {
+            user: UserDto,
+            access_token: String,
+        }
+        let client = "MediaBrowser Client=\"lueur\", Device=\"lueur\", DeviceId=\"lueur-login\", Version=\"1\"";
+        let r = self
+            .http
+            .post(format!("{}/Users/AuthenticateByName", self.url))
+            .header("Authorization", client)
+            .json(&serde_json::json!({ "Username": name, "Pw": password }))
+            .send()
+            .await
+            .context("Jellyfin unreachable")?;
+        if matches!(r.status().as_u16(), 401 | 403) {
+            return Ok(None);
+        }
+        let login: Login = r.error_for_status()?.json().await?;
+        // Only the answer matters: the token it came with is given back right away.
+        let out = self
+            .http
+            .post(format!("{}/Sessions/Logout", self.url))
+            .header("Authorization", format!("{client}, Token=\"{}\"", login.access_token));
+        if let Err(e) = out.send().await.and_then(|r| r.error_for_status()) {
+            tracing::warn!("giving Jellyfin's sign-in token back: {}", e.without_url());
+        }
+        Ok(login.user.enabled())
+    }
+
+    /// A user as it is now; `None` when deleted or disabled.
+    pub async fn user(&self, id: &str) -> Result<Option<User>> {
+        let r = self.get(&format!("/Users/{id}")).send().await.context("Jellyfin unreachable")?;
+        if r.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        Ok(r.error_for_status()?.json::<UserDto>().await?.enabled())
     }
 
     /// Server name and version: checks the URL and the key.

@@ -1,4 +1,5 @@
 mod analyze;
+mod auth;
 #[cfg(test)]
 mod bench;
 mod clock;

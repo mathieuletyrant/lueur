@@ -7,14 +7,15 @@ import { QueueCard } from "./QueueCard";
 import { SyncCard } from "./SyncCard";
 
 export function NowView() {
-  const { cfg, status, go } = useApp();
+  const { cfg, status, go, access } = useApp();
+  const restricted = access === "restricted";
   const steps = setupSteps(cfg, status);
   const done = Object.values(steps).filter(Boolean).length;
   const p = status?.player;
 
   return (
     <div className="space-y-5">
-      {done < 4 && (
+      {done < 4 && !restricted && (
         <Card className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
           <div className="flex items-center gap-3">
             <div className="grid size-9 place-items-center rounded-xl bg-gradient-to-br from-glow-1/20 to-glow-2/20 text-glow-1 ring-1 ring-glow-1/20">
@@ -39,7 +40,7 @@ export function NowView() {
 
       <div className="grid gap-5 lg:grid-cols-5">
         <AreaCard />
-        <QueueCard />
+        {!restricted && <QueueCard />}
       </div>
     </div>
   );

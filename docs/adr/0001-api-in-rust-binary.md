@@ -5,4 +5,4 @@
 ## Consequences
 
 - The web build (`apps/web/dist`) must exist before `cargo build --release` to be embedded; debug builds read it from disk.
-- No auth: the API trusts the LAN and the Umbrel `app_proxy`.
+- No auth by default: the API trusts the LAN and the Umbrel `app_proxy`. A sign-in can be turned on, see [0002](0002-sign-in-with-jellyfin.md).

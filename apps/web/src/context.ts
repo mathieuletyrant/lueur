@@ -1,12 +1,16 @@
 import { Clapperboard, Library, Settings2, SlidersHorizontal } from "lucide-react";
 import { createContext, useContext } from "react";
-import { type Config, type Status } from "./api";
+import { type Access, type Config, type Status, type User } from "./api";
 
 export type Ctx = {
   cfg: Config;
   patch: (p: unknown) => Promise<Config>;
   reloadConfig: () => void;
   status?: Status;
+  access: Access;
+  user: User | null;
+  /** After signing in or out. */
+  reloadUser: () => void;
   go: (v: View) => void;
 };
 
@@ -22,6 +26,10 @@ export const views = {
 } as const;
 
 export type View = keyof typeof views;
+
+/** The pages this access opens. */
+export const viewsFor = (access: Access) =>
+  (Object.keys(views) as View[]).filter((v) => access !== "restricted" || v === "now" || v === "look");
 
 /** Setup steps done, in onboarding order. */
 export function setupSteps(cfg: Config, status?: Status) {

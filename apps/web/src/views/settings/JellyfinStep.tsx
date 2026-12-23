@@ -6,7 +6,8 @@ import { Alert, Button, Field, Input, Select } from "../../ui";
 import { Step } from "./Step";
 
 export function JellyfinStep({ n, done }: { n: number; done: boolean }) {
-  const { cfg, patch } = useApp();
+  const { cfg, patch, access } = useApp();
+  const admin = access === "admin";
   const [open, setOpen] = useState(!done);
   const [url, setUrl] = useState(cfg.jellyfin.url);
   const [key, setKey] = useState("");
@@ -38,13 +39,15 @@ export function JellyfinStep({ n, done }: { n: number; done: boolean }) {
       onToggle={() => setOpen(!open)}
       summary={info.data ? `${info.data.name} · Jellyfin ${info.data.version}` : done ? cfg.jellyfin.url : "Where lueur learns what's playing"}
     >
+      {!admin && <p className="mb-4 text-sm text-zinc-500">Only a Jellyfin admin can change the server and its key.</p>}
       <div className="grid gap-4 sm:grid-cols-2">
         <Field label="Server URL">
-          <Input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="http://192.168.1.10:8096" spellCheck={false} />
+          <Input disabled={!admin} value={url} onChange={(e) => setUrl(e.target.value)} placeholder="http://192.168.1.10:8096" spellCheck={false} />
         </Field>
         <Field label="API key" hint="Dashboard → API keys. Must be an admin key, to read file paths.">
           <Input
             type="password"
+            disabled={!admin}
             value={key}
             onChange={(e) => setKey(e.target.value)}
             placeholder={cfg.has_api_key ? "Saved, leave empty to keep" : "Paste the key"}
@@ -52,7 +55,7 @@ export function JellyfinStep({ n, done }: { n: number; done: boolean }) {
         </Field>
       </div>
       <div className="mt-4 flex flex-wrap items-center gap-3">
-        <Button variant="primary" onClick={save} loading={saving} disabled={!url.trim() || (!key.trim() && !cfg.has_api_key)}>
+        <Button variant="primary" onClick={save} loading={saving} disabled={!admin || !url.trim() || (!key.trim() && !cfg.has_api_key)}>
           Save and test
         </Button>
         {info.loading && done && <Loader2 className="size-4 animate-spin text-zinc-500" />}

@@ -7,7 +7,7 @@ const STEP = 100;
 
 /** How the lights follow the picture: the offset, and how the clock locks on Jellyfin. */
 export function SyncCard() {
-  const { cfg, patch, status } = useApp();
+  const { cfg, patch, status, access } = useApp();
   const [offset, setOffset] = useState(cfg.look.offset_ms);
   const [sync, setSync] = useState(cfg.sync);
   const [error, setError] = useState<string>();
@@ -65,7 +65,7 @@ export function SyncCard() {
         </p>
       )}
 
-      <details className="group mt-2 border-t border-white/[0.06] pt-3">
+      {access !== "restricted" && <details className="group mt-2 border-t border-white/[0.06] pt-3">
         <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 text-xs text-zinc-400 hover:text-zinc-200">
           <span className="inline-block font-medium transition group-open:rotate-90">›</span>
           <span className="font-medium">How lueur follows the film</span>
@@ -128,7 +128,7 @@ export function SyncCard() {
             </div>
           </div>
         </div>
-      </details>
+      </details>}
       {error && <div className="mt-3"><Alert>{error}</Alert></div>}
     </Card>
   );

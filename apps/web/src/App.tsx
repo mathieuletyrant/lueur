@@ -1,11 +1,12 @@
 import { Loader2 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { api, useLoad, usePoll } from "./api";
+import { api, SIGNED_OUT, useLoad, usePoll, type Who } from "./api";
 import { BottomTabs } from "./components/layout/BottomTabs";
 import { TopBar } from "./components/layout/TopBar";
-import { AppCtx, type Ctx, setupSteps, type View, views } from "./context";
+import { AppCtx, type Ctx, setupSteps, type View, views, viewsFor } from "./context";
 import { Alert } from "./ui";
 import { LibraryView } from "./views/library";
+import { LoginView } from "./views/login";
 import { LookView } from "./views/look";
 import { NowView } from "./views/now";
 import { SettingsView } from "./views/settings";
@@ -15,8 +16,31 @@ const fromHash = (): View => {
   return h in views ? (h as View) : "now";
 };
 
+/** Asks to sign in when the server does, then shows the app. */
 export default function App() {
-  const [view, setView] = useState<View>(fromHash);
+  const who = useLoad(api.who);
+  useEffect(() => {
+    addEventListener(SIGNED_OUT, who.reload);
+    return () => removeEventListener(SIGNED_OUT, who.reload);
+  }, [who.reload]);
+
+  if (!who.data) return <Waiting error={who.error} />;
+  if (!who.data.access) return <LoginView onDone={who.reload} />;
+  // Another user starts afresh: nothing of the one before stays on the page.
+  return <Main key={who.data.user?.id} access={who.data.access} user={who.data.user} reloadUser={who.reload} />;
+}
+
+function Waiting({ error }: { error?: string }) {
+  return (
+    <div className="grid min-h-dvh place-items-center p-4">
+      {error ? <Alert>lueur is unreachable: {error}</Alert> : <Loader2 className="size-5 animate-spin text-zinc-500" />}
+    </div>
+  );
+}
+
+function Main({ access, user, reloadUser }: { access: NonNullable<Who["access"]>; user: Who["user"]; reloadUser: () => void }) {
+  const [asked, setView] = useState<View>(fromHash);
+  const view = viewsFor(access).includes(asked) ? asked : "now";
   const config = useLoad(api.config);
   const { data: status } = usePoll(api.status, view === "now" ? 400 : 1500);
 
@@ -31,23 +55,16 @@ export default function App() {
     scrollTo({ top: 0 });
   };
 
-  if (!config.data) {
-    return (
-      <div className="grid min-h-dvh place-items-center p-4">
-        {config.error ? (
-          <Alert>lueur is unreachable: {config.error}</Alert>
-        ) : (
-          <Loader2 className="size-5 animate-spin text-zinc-500" />
-        )}
-      </div>
-    );
-  }
+  if (!config.data) return <Waiting error={config.error} />;
 
   const cfg = config.data;
   const steps = Object.values(setupSteps(cfg, status));
   const ctx: Ctx = {
     cfg,
     status,
+    access,
+    user,
+    reloadUser,
     go,
     reloadConfig: config.reload,
     patch: async (p) => {
@@ -56,7 +73,8 @@ export default function App() {
       return c;
     },
   };
-  const setupDone = steps.every(Boolean);
+  // Not for a restricted user to finish.
+  const setupDone = access === "restricted" || steps.every(Boolean);
 
   return (
     <AppCtx.Provider value={ctx}>

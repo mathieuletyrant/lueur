@@ -1,16 +1,17 @@
-import { type View, views } from "../../context";
+import { type View, useApp, views, viewsFor } from "../../context";
 import { cx } from "../../ui";
 import { SetupDot } from "./TopBar";
 
 /** The tabs on mobile, at the bottom like an iOS app. */
 export function BottomTabs({ view, setupDone }: { view: View; setupDone: boolean }) {
+  const { access } = useApp();
   return (
     <nav
       className="pb-safe fixed inset-x-0 bottom-0 z-30 border-t border-white/[0.06] bg-[#09090b]/90 backdrop-blur-xl md:hidden"
       aria-label="Main"
     >
       <div className="mx-auto flex max-w-md">
-        {(Object.keys(views) as View[]).map((k) => {
+        {viewsFor(access).map((k) => {
           const { label, icon: Icon } = views[k];
           const on = view === k;
           return (

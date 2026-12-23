@@ -5,13 +5,14 @@ import { AnalysisSettings } from "./AnalysisSettings";
 import { AreaStep } from "./AreaStep";
 import { BridgeStep } from "./BridgeStep";
 import { JellyfinStep } from "./JellyfinStep";
+import { LoginCard } from "./LoginCard";
 import { LibrariesStep } from "./LibrariesStep";
 import { WledStep } from "./WledStep";
 
 type Lights = "hue" | "wled";
 
 export function SettingsView() {
-  const { cfg, status, patch } = useApp();
+  const { cfg, status, patch, access } = useApp();
   const s = setupSteps(cfg, status);
   const [lights, setLights] = useState<Lights>(cfg.wled.host ? "wled" : "hue");
 
@@ -53,8 +54,9 @@ export function SettingsView() {
         <JellyfinStep n={lights === "wled" ? 2 : 3} done={s.jellyfin} />
         <LibrariesStep n={lights === "wled" ? 3 : 4} done={s.libraries} locked={!s.jellyfin} />
       </ol>
-      <div className="mt-8">
+      <div className="mt-8 space-y-5">
         <AnalysisSettings />
+        {access === "admin" && <LoginCard locked={!s.jellyfin} />}
       </div>
     </div>
   );

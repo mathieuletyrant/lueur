@@ -45,7 +45,7 @@ const specs: Spec[] = [
 const withoutOffset = ({ offset_ms: _, ...rest }: Look) => rest;
 
 export function LookView() {
-  const { cfg, patch, status } = useApp();
+  const { cfg, patch, status, access } = useApp();
   const [look, setLook] = useState<Look>(cfg.look);
   const [error, setError] = useState<string>();
   const save = useDebounced((next: Look) =>
@@ -75,7 +75,7 @@ export function LookView() {
       />
       {error && <div className="mb-4"><Alert>{error}</Alert></div>}
 
-      <FrameTest />
+      {access !== "restricted" && <FrameTest />}
 
       <div className="grid gap-5 lg:grid-cols-5">
         <Card className="lg:col-span-3">

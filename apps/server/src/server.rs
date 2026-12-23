@@ -1,14 +1,16 @@
 //! `lueur serve`: the player, the Analysis queue and the HTTP API behind the
 //! web UI, in one process (see docs/adr/0001-api-in-rust-binary.md).
 
+use crate::auth::{self, Access, Logins};
 use crate::config::Config;
 use crate::hue::{self, Bridge};
-use crate::jellyfin::Jellyfin;
+use crate::jellyfin::{Jellyfin, User};
 use crate::player::{Hold, Live, Player, Status, TestPattern};
 use crate::queue::{self, Queue};
 use crate::track;
-use axum::extract::{Query, State};
-use axum::http::{StatusCode, Uri, header};
+use axum::extract::{Extension, MatchedPath, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -32,6 +34,7 @@ struct App {
     last_scan: Mutex<Option<LastScan>>,
     /// Barcodes by track file, with the track's modification time.
     barcodes: Mutex<std::collections::HashMap<PathBuf, Barcode>>,
+    logins: Logins,
 }
 
 #[derive(Clone, Serialize)]
@@ -121,11 +124,12 @@ pub async fn serve(path: PathBuf, cfg: Config, port: u16) -> anyhow::Result<()> 
         stopping: AtomicBool::new(false),
         last_scan: Mutex::new(None),
         barcodes: Default::default(),
+        logins: Logins::default(),
     });
     let sup = tokio::spawn(supervise(app.clone()));
     tokio::spawn(auto_scan(app.clone()));
 
-    let router = Router::new()
+    let api = Router::new()
         .route("/api/config", get(get_config).patch(patch_config))
         .route("/api/status", get(status))
         .route("/api/bridges", get(bridges))
@@ -147,6 +151,11 @@ pub async fn serve(path: PathBuf, cfg: Config, port: u16) -> anyhow::Result<()> 
         .route("/api/calibration.mp4", get(calibration))
         .route("/api/hold", axum::routing::put(put_hold).delete(delete_hold))
         .route("/api/fs", get(fs))
+        // On every route above, and only there: the UI's files hold nothing private.
+        .route_layer(axum::middleware::from_fn_with_state(app.clone(), guard));
+    let router = Router::new()
+        .route("/api/login", get(who).post(login).delete(logout))
+        .merge(api)
         .fallback(web)
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
@@ -189,6 +198,91 @@ async fn supervise(app: Arc<App>) {
     }
 }
 
+fn forbidden(msg: &str) -> ApiError {
+    ApiError(StatusCode::FORBIDDEN, msg.into())
+}
+
+impl App {
+    /// The user signed in, looked up in Jellyfin again now and then.
+    async fn signed_in(&self, headers: &HeaderMap) -> Option<User> {
+        let secret = auth::secret(headers)?;
+        let (user, check) = self.logins.user(secret, Instant::now())?;
+        if !check {
+            return Some(user);
+        }
+        match self.jellyfin().ok()?.user(&user.id).await {
+            Ok(now) => {
+                self.logins.checked(secret, now.clone(), Instant::now());
+                now
+            }
+            // Jellyfin is down: whoever signed in before still may.
+            Err(e) => {
+                warn!("checking who is signed in: {e:#}");
+                Some(user)
+            }
+        }
+    }
+}
+
+/// Lets an API call through when its user may make it.
+async fn guard(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
+    let user = app.signed_in(req.headers()).await;
+    let Some(access) = Access::of(&app.config().login, user.as_ref()) else {
+        return ApiError(StatusCode::UNAUTHORIZED, "sign in first".into()).into_response();
+    };
+    let route = req.extensions().get::<MatchedPath>().map_or("", |m| m.as_str());
+    if !access.may_call(req.method(), route) {
+        return forbidden("your account can't do this").into_response();
+    }
+    req.extensions_mut().insert(access);
+    next.run(req).await
+}
+
+/// Who is signed in and what the UI may show; no access: it must sign in.
+async fn who(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
+    let user = app.signed_in(&headers).await;
+    let access = Access::of(&app.config().login, user.as_ref());
+    Ok(Json(json!({ "access": access, "user": user.filter(|_| access.is_some()) })))
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    name: String,
+    password: String,
+}
+
+/// Signs in with a Jellyfin account. Works with the sign-in off too: turning it on needs one.
+async fn login(State(app): State<Arc<App>>, headers: HeaderMap, Json(r): Json<LoginReq>) -> Result<Response, ApiError> {
+    let jellyfin = app.jellyfin()?;
+    let name = r.name.trim();
+    if name.is_empty() || name.len() > 256 {
+        return Err(bad("user name required"));
+    }
+    if !app.logins.may_try(name, Instant::now()) {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too many tries, wait a minute".into()));
+    }
+    let Some(user) = jellyfin.login(name, &r.password).await? else {
+        warn!("sign-in refused by Jellyfin");
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "wrong user name or password".into()));
+    };
+    let login = app.config().login;
+    // With the sign-in off, one only serves to turn it on.
+    if !user.admin && (!login.enabled || Access::of(&login, Some(&user)).is_none()) {
+        return Err(forbidden("only Jellyfin admins can sign in"));
+    }
+    info!("{} signed in", user.name);
+    let body = Json(json!(user));
+    let secret = app.logins.open(user, Instant::now())?;
+    Ok(([(header::SET_COOKIE, auth::cookie(Some(&secret), &headers))], body).into_response())
+}
+
+async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Some(secret) = auth::secret(&headers) {
+        app.logins.close(secret);
+    }
+    ([(header::SET_COOKIE, auth::cookie(None, &headers))], Json(json!({}))).into_response()
+}
+
 /// Config without its secrets.
 fn public(cfg: &Config) -> Value {
     let mut v = serde_json::to_value(cfg).unwrap_or_default();
@@ -221,9 +315,19 @@ async fn get_config(State(app): State<Arc<App>>) -> Res {
     Ok(Json(public(&app.config())))
 }
 
-async fn patch_config(State(app): State<Arc<App>>, Json(patch): Json<Value>) -> Res {
+async fn patch_config(
+    State(app): State<Arc<App>>,
+    Extension(access): Extension<Access>,
+    headers: HeaderMap,
+    Json(patch): Json<Value>,
+) -> Res {
+    if !access.may_patch(&patch) {
+        return Err(forbidden("your account can't change this"));
+    }
+    // Turning the sign-in on needs an admin signed in: nobody locks themselves out.
+    let admin = app.signed_in(&headers).await.is_some_and(|u| u.admin);
     // The Look, the job count and the Auto scan apply live; anything else restarts the player.
-    let live = ["look", "jobs", "auto_scan_minutes", "exclude", "analysis", "lights_on"];
+    let live = ["look", "jobs", "auto_scan_minutes", "exclude", "analysis", "lights_on", "login"];
     let reload = patch.as_object().is_some_and(|o| o.keys().any(|k| !live.contains(&k.as_str())));
     let cfg = app.update(
         |c| {
@@ -240,6 +344,9 @@ async fn patch_config(State(app): State<Arc<App>>, Json(patch): Json<Value>) -> 
                     n.clone_from(o);
                 }
             }
+            if next.login.enabled && !c.login.enabled && !admin {
+                return Err(forbidden("sign in as a Jellyfin admin first"));
+            }
             *c = next;
             Ok(())
         },
@@ -248,11 +355,19 @@ async fn patch_config(State(app): State<Arc<App>>, Json(patch): Json<Value>) -> 
     Ok(Json(public(&cfg)))
 }
 
-async fn status(State(app): State<Arc<App>>) -> Res {
+async fn status(State(app): State<Arc<App>>, Extension(access): Extension<Access>) -> Res {
     let player = app.live.status.lock().unwrap().clone();
     let last_scan = app.last_scan.lock().unwrap().clone();
     let hold = app.live.hold.lock().unwrap().clone();
-    Ok(Json(json!({ "player": player, "queue": app.queue.snapshot(), "last_scan": last_scan, "hold": hold })))
+    let mut v = json!({ "player": player, "queue": app.queue.snapshot(), "last_scan": last_scan, "hold": hold });
+    if access == Access::Restricted {
+        // Films a user may not see in Jellyfin.
+        for names in ["running", "next", "failed"] {
+            v["queue"][names] = json!([]);
+        }
+        v["hold"] = Value::Null;
+    }
+    Ok(Json(v))
 }
 
 async fn bridges() -> Res<Vec<hue::Found>> {
@@ -507,8 +622,17 @@ struct FrameQuery {
 }
 
 /// One frame of a video, as a JPEG (to pick a moment to hold on the lights).
-async fn frame(State(app): State<Arc<App>>, Query(q): Query<FrameQuery>) -> Result<Response, ApiError> {
+async fn frame(
+    State(app): State<Arc<App>>,
+    Extension(access): Extension<Access>,
+    Query(q): Query<FrameQuery>,
+) -> Result<Response, ApiError> {
     app.library_video(&q.path)?;
+    let plays =
+        |p: &Path| app.live.status.lock().unwrap().playing.as_ref().is_some_and(|n| n.path.as_deref() == Some(p));
+    if access == Access::Restricted && !plays(&q.path) {
+        return Err(forbidden("only the film that plays"));
+    }
     let out = tokio::task::spawn_blocking(move || {
         std::process::Command::new("nice")
             .args(["-n", "19", "ffmpeg", "-v", "error", "-ss", &format!("{:.2}", q.t.max(0.0)), "-i"])
@@ -564,7 +688,8 @@ async fn barcode(State(app): State<Arc<App>>, Query(q): Query<BarcodeQuery>) -> 
 
 /// The calibration clip, 2 s per color with sharp cuts, so the lights' lag
 /// shows. `left|right` splits the screen, to check each light sits on its side.
-const CALIBRATION: [&str; 10] = ["red", "black", "lime", "black", "blue", "black", "red|blue", "black", "blue|red", "black"];
+const CALIBRATION: [&str; 10] =
+    ["red", "black", "lime", "black", "blue", "black", "red|blue", "black", "blue|red", "black"];
 const CALIBRATION_LOOPS: usize = 3;
 
 fn calibration_filter() -> String {
@@ -579,7 +704,9 @@ fn calibration_filter() -> String {
         };
     }
     (0..n).for_each(|i| f += &format!("[s{i}]"));
-    f + &format!("concat=n={n}:v=1:a=0,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709[v]")
+    f + &format!(
+        "concat=n={n}:v=1:a=0,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709[v]"
+    )
 }
 
 /// Downloads the calibration clip, to add to a Jellyfin library and play on
@@ -711,7 +838,8 @@ mod tests {
     use proptest::prelude::*;
 
     fn any_json() -> impl Strategy<Value = Value> {
-        let leaf = prop_oneof![Just(Value::Null), any::<bool>().prop_map(Value::from), any::<i8>().prop_map(Value::from)];
+        let leaf =
+            prop_oneof![Just(Value::Null), any::<bool>().prop_map(Value::from), any::<i8>().prop_map(Value::from)];
         leaf.prop_recursive(3, 16, 3, |inner| {
             prop::collection::btree_map("[a-c]", inner, 0..4).prop_map(|m| Value::Object(m.into_iter().collect()))
         })

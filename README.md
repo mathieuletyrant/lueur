@@ -41,6 +41,7 @@ No Sync Box, no PC, no Hue Sync app: each film is analyzed once, then your light
 - 🧭 **Guided setup**: bridge discovery and pairing, entertainment area, Jellyfin, libraries
 - 🎚️ **Live look**: intensity presets from *Subtle* to *Intense*, then brightness, saturation, smoothing, spread and warm greys, applied during the film
 - 💡 **Find a light**: click one in the area view and it blinks
+- 🔐 **Optional sign-in** with your Jellyfin account, for admins only or for everyone
 - 🐳 **One container**: a single Rust binary serves the player, the API and the UI
 
 <table>
@@ -87,6 +88,18 @@ The image is amd64, tagged `latest`, `x.y` and `x.y.z`. `--device /dev/dri` is o
 
 > [!TIP]
 > When Jellyfin and lueur see the files under different paths (different containers or machines), pick lueur's folder for each library in Setup → Libraries.
+
+### 🔐 Sign-in
+
+lueur has no sign-in by default: whoever can open its page can do everything. To ask for a Jellyfin account, turn on **Settings → Sign-in → Require sign-in**, signing in as a Jellyfin admin. Then pick what the other Jellyfin users may do:
+
+| | |
+|---|---|
+| **None** | Only Jellyfin admins can sign in (default) |
+| **Restricted** | The Now and Look pages: tune the lights, switch them on or off |
+| **Full** | Everything but the sign-in and Jellyfin's address and key. They see the films of every library, even those Jellyfin hides from them |
+
+Jellyfin down and locked out? Set `"login": { "enabled": false }` in `lueur.json` and restart lueur. If lueur is reachable from outside your network, put it behind HTTPS: the password crosses it.
 
 ## 💡 Hue
 
@@ -141,6 +154,7 @@ apps/server      Rust · tokio · axum · OpenSSL (DTLS) · ffmpeg
   src/jellyfin   now playing, playback clock, libraries, devices
   src/player     Jellyfin → track → lights at 50 Hz, live status
   src/queue      background analysis queue
+  src/auth       sign-in with Jellyfin, who may do what
   src/server     `lueur serve`: HTTP API + embedded UI
 apps/web         React 19 · Vite · Tailwind 4 · TypeScript
   src/views      one folder per screen (now, library, look, settings), one file per card or step

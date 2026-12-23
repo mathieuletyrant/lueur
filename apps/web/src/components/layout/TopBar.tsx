@@ -1,12 +1,13 @@
-import { Lightbulb, LightbulbOff } from "lucide-react";
-import type { Status } from "../../api";
-import { type View, useApp, views } from "../../context";
+import { Lightbulb, LightbulbOff, LogOut } from "lucide-react";
+import { api, type Status } from "../../api";
+import { type View, useApp, views, viewsFor } from "../../context";
 import { cx } from "../../ui";
 import { Logo } from "./Logo";
 import { StatusPill } from "./StatusPill";
 
 /** Logo and status; on desktop, the tabs too (on mobile they live in `BottomTabs`). */
 export function TopBar({ view, setupDone, player }: { view: View; setupDone: boolean; player?: Status["player"] }) {
+  const { access } = useApp();
   return (
     <header className="sticky top-0 z-30 border-b border-white/[0.06] bg-[#09090b]/85 backdrop-blur-xl">
       <div className="mx-auto flex h-14 max-w-5xl items-center gap-6 px-4 md:h-16 md:px-6">
@@ -17,7 +18,7 @@ export function TopBar({ view, setupDone, player }: { view: View; setupDone: boo
         <StatusPill setupDone={setupDone} player={player} />
         <LightsSwitch />
         <nav className="hidden gap-1 md:flex" aria-label="Main">
-          {(Object.keys(views) as View[]).map((k) => {
+          {viewsFor(access).map((k) => {
             const { label, icon: Icon } = views[k];
             return (
               <a
@@ -36,6 +37,7 @@ export function TopBar({ view, setupDone, player }: { view: View; setupDone: boo
             );
           })}
         </nav>
+        <SignOut />
       </div>
     </header>
   );
@@ -59,6 +61,23 @@ function LightsSwitch() {
     >
       <Icon className="size-4" />
       {!on && "Lights paused"}
+    </button>
+  );
+}
+
+/** Only while someone is signed in. */
+function SignOut() {
+  const { user, reloadUser } = useApp();
+  if (!user) return null;
+  return (
+    <button
+      type="button"
+      onClick={() => api.logout().finally(reloadUser)}
+      title={`Sign out ${user.name}`}
+      aria-label={`Sign out ${user.name}`}
+      className="-mr-2 rounded-full p-2 text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-100"
+    >
+      <LogOut className="size-4" />
     </button>
   );
 }

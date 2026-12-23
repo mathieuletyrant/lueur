@@ -30,6 +30,16 @@ _Avoid_: Bandeau, ribbon, LED tape
 How a Strip runs around the screen: the corner it starts from, its direction, and the LEDs behind each side.
 _Avoid_: Mapping, geometry
 
+## Access
+
+**Sign-in**:
+Opening the UI with a Jellyfin account, when lueur asks for one; Jellyfin checks the password.
+_Avoid_: Registration, lueur account
+
+**Access**:
+What a signed-in user may do: everything for a Jellyfin admin; for the others none, restricted (Now and Look) or full.
+_Avoid_: Role, permission, group
+
 ## Media
 
 **Library**:

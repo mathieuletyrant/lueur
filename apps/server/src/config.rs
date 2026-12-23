@@ -11,6 +11,7 @@ pub struct Config {
     pub hue: HueConfig,
     pub wled: WledConfig,
     pub jellyfin: JellyfinConfig,
+    pub login: LoginConfig,
     /// Jellyfin libraries lueur follows, with the folder where lueur sees them.
     pub libraries: Vec<Library>,
     /// Paths as seen by Jellyfin → paths as seen by lueur (on top of `libraries`).
@@ -28,6 +29,28 @@ pub struct Config {
     pub analysis: AnalysisConfig,
     /// Off: the lights stay as they are, films don't take them over.
     pub lights_on: bool,
+}
+
+/// Signing in to the web UI with a Jellyfin account.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct LoginConfig {
+    /// Off: no sign-in, whoever reaches lueur can do everything.
+    pub enabled: bool,
+    /// What Jellyfin users who aren't admins may do.
+    pub users: UserAccess,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UserAccess {
+    /// They can't sign in.
+    #[default]
+    None,
+    /// The Now and Look pages: tune the lights, switch them off.
+    Restricted,
+    /// Everything but the sign-in settings and Jellyfin's address and key.
+    Full,
 }
 
 /// How hard background analyses may work.
@@ -89,6 +112,7 @@ impl Default for Config {
             hue: Default::default(),
             wled: Default::default(),
             jellyfin: Default::default(),
+            login: Default::default(),
             libraries: Vec::new(),
             path_map: Vec::new(),
             look: Look::default(),

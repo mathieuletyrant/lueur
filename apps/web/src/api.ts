@@ -36,11 +36,18 @@ export type WledConfig = {
 
 export type WledFound = { host: string; name: string; version: string; leds: number };
 
+/** What the signed-in user may do; everyone is an admin without a sign-in. */
+export type Access = "admin" | "full" | "restricted";
+export type User = { id: string; name: string; admin: boolean };
+/** No access: sign in first. */
+export type Who = { access: Access | null; user: User | null };
+
 export type Config = {
   store: string;
   hue: { bridge: string; area?: string | null };
   wled: WledConfig;
   jellyfin: { url: string; device?: string | null };
+  login: { enabled: boolean; users: "none" | "restricted" | "full" };
   libraries: Library[];
   look: Look;
   auto_analyze: boolean;
@@ -111,6 +118,9 @@ export type Video = {
 };
 export type Dir = { path: string; parent: string | null; dirs: string[] };
 
+/** Sent on `window` when the server asks to sign in (again). */
+export const SIGNED_OUT = "lueur:signed-out";
+
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const r = await fetch(`/api/${path}`, {
     method,
@@ -118,11 +128,15 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await r.json().catch(() => ({}));
+  if (r.status === 401 && path !== "login") dispatchEvent(new Event(SIGNED_OUT));
   if (!r.ok) throw new Error(data.error ?? `${r.status} ${r.statusText}`);
   return data as T;
 }
 
 export const api = {
+  who: () => call<Who>("GET", "login"),
+  login: (name: string, password: string) => call<User>("POST", "login", { name, password }),
+  logout: () => call<object>("DELETE", "login"),
   config: () => call<Config>("GET", "config"),
   patch: (p: unknown) => call<Config>("PATCH", "config", p),
   status: () => call<Status>("GET", "status"),
